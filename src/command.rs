@@ -1,0 +1,135 @@
+//! A command line, run in the folder until it ends or the run's time is over.
+
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// How a command ended.
+pub struct Ended {
+    /// Whether it ended with the code 0.
+    pub passed: bool,
+    /// What it wrote to its output.
+    pub out: String,
+    /// What it wrote to its error output.
+    pub err: String,
+}
+
+impl Ended {
+    /// What it wrote, output first.
+    pub fn said(&self) -> String {
+        let (out, err) = (self.out.trim(), self.err.trim());
+        match (out.is_empty(), err.is_empty()) {
+            (_, true) => out.to_owned(),
+            (true, false) => err.to_owned(),
+            (false, false) => format!("{out}\n{err}"),
+        }
+    }
+}
+
+/// The run's time was over before the command ended.
+pub struct TimeOver;
+
+fn shell(line: &str) -> Command {
+    if cfg!(windows) {
+        let mut command = Command::new("cmd");
+        command.args(["/C", line]);
+        command
+    } else {
+        let mut command = Command::new("sh");
+        command.args(["-c", line]);
+        command
+    }
+}
+
+fn reader(mut stream: impl Read + Send + 'static) -> JoinHandle<String> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stream.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    })
+}
+
+fn stop(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // The command runs in a group of its own, so whatever it started stops with it.
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Runs a command line in the folder, with these variables and this input.
+///
+/// # Errors
+///
+/// [`TimeOver`] when the deadline passes first. A command that cannot start ends as refused.
+pub fn run(
+    line: &str,
+    folder: &Path,
+    variables: &[(&str, String)],
+    input: &str,
+    deadline: Instant,
+) -> Result<Ended, TimeOver> {
+    let mut command = shell(line);
+    command
+        .current_dir(folder)
+        .envs(variables.iter().map(|(key, value)| (*key, value)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return Ok(Ended {
+                passed: false,
+                out: String::new(),
+                err: format!("the command could not start: {error}"),
+            });
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let input = input.to_owned();
+        thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        });
+    }
+    let out = child.stdout.take().map(reader);
+    let err = child.stderr.take().map(reader);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let text = |handle: Option<JoinHandle<String>>| {
+                    handle
+                        .and_then(|handle| handle.join().ok())
+                        .unwrap_or_default()
+                };
+                return Ok(Ended {
+                    passed: status.success(),
+                    out: text(out),
+                    err: text(err),
+                });
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                stop(&mut child);
+                return Err(TimeOver);
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(error) => {
+                stop(&mut child);
+                return Ok(Ended {
+                    passed: false,
+                    out: String::new(),
+                    err: format!("the command could not be followed: {error}"),
+                });
+            }
+        }
+    }
+}
