@@ -433,3 +433,21 @@ fn records_are_kept_and_the_month_is_kept_to() {
     let records: Vec<_> = records.collect();
     assert_eq!(records.len(), 3);
 }
+
+#[test]
+fn a_silent_failing_command_is_named_with_its_code() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let plan = plan(
+        r#"{ "$schema": "vpf/1.1", "wish": "Green tests", "limits": { "repeats": 1 },
+             "steps": [
+               { "id": "test", "do": "Run the tests.", "by": "algorithm", "run": "exit 3" }
+             ] }"#,
+    );
+    let (agent, mut person) = (no_agent(), Scripted::new(&["no"]));
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
+
+    assert_eq!(
+        record.steps[0].attempts[0].proofs[0].points.as_deref(),
+        Some("The command `exit 3` ended with the code 3 and wrote nothing.")
+    );
+}
