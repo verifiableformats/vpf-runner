@@ -183,3 +183,135 @@ fn a_person_picks_from_the_choices_and_sends_work_back() {
         "tea\ncoffee\n"
     );
 }
+
+/// The one run kept in the folder, as JSON.
+fn kept(folder: &Path) -> serde_json::Value {
+    let mut runs: Vec<_> = fs::read_dir(folder.join(".vpf/runs"))
+        .expect("runs")
+        .map(|entry| entry.expect("a run").path())
+        .collect();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let text = fs::read_to_string(runs.remove(0)).expect("a run");
+    serde_json::from_str(&text).expect("JSON")
+}
+
+#[test]
+fn a_detached_run_is_answered_from_elsewhere_and_goes_on() {
+    let folder = tempfile::tempdir().expect("a folder");
+    fs::write(
+        folder.path().join("hello.vpf.json"),
+        r#"{ "$schema": "vpf/1.1", "wish": "A greeting",
+             "steps": [
+               { "id": "name", "do": "Say a name.", "by": "person", "person": "ana" },
+               { "id": "hello", "do": "Greet.", "by": "algorithm", "run": "echo 'hello {{name}}' >> log" }
+             ] }"#,
+    )
+    .expect("a plan");
+    let output = run(folder.path(), &["--detach", "hello.vpf.json"], "");
+    let out = text(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{out}\n{}",
+        text(&output.stderr)
+    );
+    assert!(out.contains("For ana: Step 1 · name: Say a name."), "{out}");
+    assert!(out.contains("vpf-run answer"), "{out}");
+
+    let record = kept(folder.path());
+    let id = record["id"].as_str().expect("an id").to_owned();
+    let key = record["waiting"][0]["key"]
+        .as_str()
+        .expect("a key")
+        .to_owned();
+    let status = text(&run(folder.path(), &["status"], "").stdout);
+    assert!(status.contains(&id), "{status}");
+    assert!(status.contains(&key), "{status}");
+    assert!(status.contains("For ana"), "{status}");
+
+    let refused = run(folder.path(), &["answer", &id, &key, "Ana"], "");
+    assert_eq!(refused.status.code(), Some(1), "only ana answers");
+    assert!(
+        text(&refused.stdout).contains("ana"),
+        "{}",
+        text(&refused.stdout)
+    );
+    let answered = run(
+        folder.path(),
+        &["answer", &id[..12], &key, "Ana", "--as", "ana"],
+        "",
+    );
+    assert!(
+        answered.status.success(),
+        "{}{}",
+        text(&answered.stdout),
+        text(&answered.stderr)
+    );
+
+    let went = run(folder.path(), &["go"], "");
+    let out = text(&went.stdout);
+    assert!(went.status.success(), "{out}\n{}", text(&went.stderr));
+    assert!(out.contains("Done"), "{out}");
+    assert_eq!(
+        fs::read_to_string(folder.path().join("log")).expect("log"),
+        "hello Ana\n"
+    );
+    assert_eq!(kept(folder.path())["outcome"], "done");
+    let status = text(&run(folder.path(), &["status"], "").stdout);
+    assert!(status.contains("No run waits"), "{status}");
+}
+
+#[test]
+fn a_run_that_waits_for_a_time_shows_when_and_takes_a_new_version() {
+    let folder = tempfile::tempdir().expect("a folder");
+    fs::write(
+        folder.path().join("trip.vpf.json"),
+        r#"{ "$schema": "vpf/1.1", "wish": "A trip",
+             "steps": [
+               { "id": "where", "do": "Where to?", "by": "algorithm", "run": "echo Rome" },
+               { "id": "book", "do": "Book.", "by": "algorithm", "run": "echo 'hotel {{where}}' >> log",
+                 "not_before": "P1D" }
+             ] }"#,
+    )
+    .expect("a plan");
+    let output = run(folder.path(), &["trip.vpf.json", "--detach"], "");
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output.stdout));
+    let id = kept(folder.path())["id"]
+        .as_str()
+        .expect("an id")
+        .to_owned();
+    let status = text(&run(folder.path(), &["status"], "").stdout);
+    assert!(status.contains("book may start"), "{status}");
+
+    fs::write(
+        folder.path().join("trip-2.vpf.json"),
+        r#"{ "$schema": "vpf/1.1", "wish": "A trip",
+             "steps": [
+               { "id": "where", "do": "Where to?", "by": "algorithm", "run": "echo Rome" },
+               { "id": "train", "do": "Book a train.", "by": "algorithm", "run": "echo 'train {{where}}' >> log" }
+             ] }"#,
+    )
+    .expect("a new version");
+    let unapproved = run(folder.path(), &["change", &id, "trip-2.vpf.json"], "");
+    assert_eq!(unapproved.status.code(), Some(2));
+    let changed = run(
+        folder.path(),
+        &["change", &id, "trip-2.vpf.json", "--approved-by", "caio"],
+        "",
+    );
+    assert!(
+        changed.status.success(),
+        "{}{}",
+        text(&changed.stdout),
+        text(&changed.stderr)
+    );
+    let went = run(folder.path(), &["go", &id], "");
+    assert!(went.status.success(), "{}", text(&went.stdout));
+    assert_eq!(
+        fs::read_to_string(folder.path().join("log")).expect("log"),
+        "train Rome\n"
+    );
+    let record = kept(folder.path());
+    assert_eq!(record["versions"][1]["approved_by"], "caio");
+    assert_eq!(record["versions"][1]["from"], "train");
+}

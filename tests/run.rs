@@ -253,7 +253,7 @@ fn the_person_answers_and_approves() {
 }
 
 #[test]
-fn a_person_who_does_not_answer_stops_the_run() {
+fn a_person_who_does_not_answer_leaves_the_run_waiting() {
     let folder = tempfile::tempdir().expect("a folder");
     let plan = plan(
         r#"{ "$schema": "vpf/1.1", "wish": "A name",
@@ -262,7 +262,7 @@ fn a_person_who_does_not_answer_stops_the_run() {
     let (mut agent, mut person) = (no_agent(), Scripted::default());
     let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
 
-    assert!(matches!(record.outcome, Outcome::Stopped(_)));
+    assert!(matches!(record.outcome, Outcome::Waiting(_)));
 }
 
 #[test]
