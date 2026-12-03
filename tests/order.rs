@@ -215,7 +215,7 @@ fn a_step_for_named_people_is_given_to_them() {
     assert_eq!(person.asks[0].people, ["carlos", "marta"]);
     assert_eq!(person.asks[1].people, ["dra-lucia"]);
     assert_eq!(person.asks[2].people, ["editor"]);
-    assert!(person.asks[3].people.is_empty());
+    assert_eq!(person.asks[3].people, Vec::<String>::new());
 }
 
 const REPORT: &str = r#"{ "$schema": "vpf/1.1", "wish": "The report",
@@ -331,7 +331,7 @@ fn with_no_step_chosen_the_work_goes_back_to_its_own_step() {
     assert_eq!(record.outcome, Outcome::Done);
     assert_eq!(requests.borrow().len(), 1);
     assert_eq!(log(folder.path()), "intro\nending\nreport\nreport\n");
-    assert!(record.steps[3].attempts[0].back.is_empty());
+    assert_eq!(record.steps[3].attempts[0].back, Vec::<String>::new());
 }
 
 #[test]

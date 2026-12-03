@@ -1470,8 +1470,8 @@ mod tests {
             items(r#"["a", 2, {"x":1}, null]"#),
             ["a", "2", r#"{"x":1}"#, ""]
         );
-        assert!(items("").is_empty());
-        assert!(items("[]").is_empty());
+        assert_eq!(items(""), Vec::<String>::new());
+        assert_eq!(items("[]"), Vec::<String>::new());
     }
 
     #[test]
@@ -1492,6 +1492,9 @@ mod tests {
             named_in_points("They disagree.\nback to: numbers, ending", &offered),
             ids(&["numbers"])
         );
-        assert!(named_in_points("The numbers are wrong.", &offered).is_empty());
+        assert_eq!(
+            named_in_points("The numbers are wrong.", &offered),
+            Vec::<String>::new()
+        );
     }
 }
