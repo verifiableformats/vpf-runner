@@ -1,93 +1,20 @@
 //! A run, step by step, with an agent and a person played by the tests.
 
-use std::cell::RefCell;
-use std::collections::VecDeque;
+mod common;
+
 use std::fs;
 use std::path::Path;
-use std::rc::Rc;
 use std::time::Duration;
 
-use vpf::Plan;
-use vpf_runner::{AgentAnswer, AgentRequest, Outcome, Person, Role, Runner, Verdict};
+use vpf_runner::{AgentAnswer, Outcome, Role, Runner};
 
-fn plan(text: &str) -> Plan {
-    let report = vpf::check(text);
-    assert!(report.problems.is_empty(), "{:?}", report.problems);
-    report.plan.expect("a plan")
-}
-
-/// A person who answers from a list, and keeps what they were told and asked.
-#[derive(Default)]
-struct Scripted {
-    replies: VecDeque<String>,
-    heard: Vec<String>,
-}
-
-impl Scripted {
-    fn new(replies: &[&str]) -> Self {
-        Self {
-            replies: replies.iter().map(|&reply| reply.to_owned()).collect(),
-            heard: Vec::new(),
-        }
-    }
-}
-
-impl Person for Scripted {
-    fn tell(&mut self, text: &str) {
-        self.heard.push(text.to_owned());
-    }
-
-    fn answer(&mut self, question: &str) -> Option<String> {
-        self.heard.push(question.to_owned());
-        self.replies.pop_front()
-    }
-
-    fn approve(&mut self, question: &str) -> Option<Verdict> {
-        self.heard.push(question.to_owned());
-        let reply = self.replies.pop_front()?;
-        Some(match reply.strip_prefix("no") {
-            Some(points) => Verdict::No(points.trim_start_matches(':').trim().to_owned()),
-            None => Verdict::Yes,
-        })
-    }
-}
-
-type Requests = Rc<RefCell<Vec<(Role, String)>>>;
-
-/// An agent played by a closure, keeping each request it was given.
-fn agent(
-    mut answer: impl FnMut(&AgentRequest<'_>, usize) -> AgentAnswer,
-) -> (
-    impl FnMut(&AgentRequest<'_>) -> Result<AgentAnswer, String>,
-    Requests,
-) {
-    let requests: Requests = Rc::default();
-    let kept = Rc::clone(&requests);
-    let agent = move |request: &AgentRequest<'_>| {
-        let count = kept.borrow().len();
-        kept.borrow_mut()
-            .push((request.role, request.prompt.clone()));
-        Ok(answer(request, count))
-    };
-    (agent, requests)
-}
-
-fn said(text: &str) -> AgentAnswer {
-    AgentAnswer {
-        text: text.to_owned(),
-        cost: Some(0.0),
-    }
-}
-
-fn no_agent() -> impl FnMut(&AgentRequest<'_>) -> Result<AgentAnswer, String> {
-    |_: &AgentRequest<'_>| Err("no agent in this test".to_owned())
-}
+use common::{Scripted, agent, no_agent, plan, said};
 
 #[test]
 fn commands_run_in_order_and_fill_references() {
     let folder = tempfile::tempdir().expect("a folder");
     let plan = plan(
-        r#"{ "$schema": "vpf/1", "wish": "A greeting",
+        r#"{ "$schema": "vpf/1.1", "wish": "A greeting",
              "steps": [
                { "id": "name", "do": "Say the name.", "by": "algorithm", "run": "echo {{asked}}" },
                { "id": "greet", "do": "Greet {{name}}.", "by": "algorithm", "run": "echo hello {{ name }}" }
@@ -111,7 +38,7 @@ fn refused_work_goes_back_with_the_points() {
     let folder = tempfile::tempdir().expect("a folder");
     let path = folder.path().to_owned();
     let plan = plan(
-        r#"{ "$schema": "vpf/1", "wish": "The report, written",
+        r#"{ "$schema": "vpf/1.1", "wish": "The report, written",
              "steps": [
                { "id": "report", "do": "Write the report.", "by": "agent",
                  "proof": { "by": "algorithm", "needs": [{ "need": "files", "path": "report.md" }] } }
@@ -131,12 +58,12 @@ fn refused_work_goes_back_with_the_points() {
     assert_eq!(record.steps[0].answer.as_deref(), Some("attempt 1"));
     let requests = requests.borrow();
     assert_eq!(requests.len(), 2);
-    let (role, first) = &requests[0];
+    let (role, first) = (&requests[0].role, &requests[0].prompt);
     assert_eq!(*role, Role::Work);
     assert!(first.contains("The wish: The report, written"), "{first}");
     assert!(first.contains("What will prove your work"), "{first}");
     assert!(first.contains("report.md"), "{first}");
-    let (_, second) = &requests[1];
+    let second = &requests[1].prompt;
     assert!(second.contains("attempt 0"), "{second}");
     assert!(second.contains("report.md"), "{second}");
     assert!(second.contains("refused"), "{second}");
@@ -146,7 +73,7 @@ fn refused_work_goes_back_with_the_points() {
 fn another_agent_proves_and_only_reads() {
     let folder = tempfile::tempdir().expect("a folder");
     let plan = plan(
-        r#"{ "$schema": "vpf/1", "wish": "A title",
+        r#"{ "$schema": "vpf/1.1", "wish": "A title",
              "steps": [
                { "id": "title", "do": "Write a title.", "by": "agent", "agent": "writer",
                  "proof": { "by": "agent", "agent": "editor", "check": "{{title}} is short." } }
@@ -169,12 +96,16 @@ fn another_agent_proves_and_only_reads() {
         Some("It is not catchy.")
     );
     let requests = requests.borrow();
-    assert_eq!(requests[1].0, Role::Judge);
-    assert!(requests[1].1.contains("PASS or FAIL"), "{}", requests[1].1);
+    assert_eq!(requests[1].role, Role::Judge);
     assert!(
-        requests[2].1.contains("It is not catchy."),
+        requests[1].prompt.contains("PASS or FAIL"),
         "{}",
-        requests[2].1
+        requests[1].prompt
+    );
+    assert!(
+        requests[2].prompt.contains("It is not catchy."),
+        "{}",
+        requests[2].prompt
     );
 }
 
@@ -183,7 +114,7 @@ fn a_proving_agent_that_changes_the_folder_stops_the_run() {
     let folder = tempfile::tempdir().expect("a folder");
     let path = folder.path().to_owned();
     let plan = plan(
-        r#"{ "$schema": "vpf/1", "wish": "A title",
+        r#"{ "$schema": "vpf/1.1", "wish": "A title",
              "steps": [
                { "id": "title", "do": "Write a title.", "by": "agent",
                  "proof": { "by": "agent", "check": "It is short." } }
@@ -210,7 +141,7 @@ fn an_agent_without_write_may_not_change_the_folder() {
     let folder = tempfile::tempdir().expect("a folder");
     let path = folder.path().to_owned();
     let plan = plan(
-        r#"{ "$schema": "vpf/1", "wish": "A summary",
+        r#"{ "$schema": "vpf/1.1", "wish": "A summary",
              "steps": [
                { "id": "sum", "do": "Sum up the notes.", "by": "agent", "tools": ["read", "internet"],
                  "proof": { "by": "person" } }
@@ -234,7 +165,7 @@ fn an_agent_without_write_may_not_change_the_folder() {
 fn after_the_repeats_the_person_decides() {
     let folder = tempfile::tempdir().expect("a folder");
     let plan = plan(
-        r#"{ "$schema": "vpf/1", "wish": "Green tests", "limits": { "repeats": 2 },
+        r#"{ "$schema": "vpf/1.1", "wish": "Green tests", "limits": { "repeats": 2 },
              "steps": [ { "id": "test", "do": "Run the tests.", "by": "algorithm", "run": "echo red; exit 1" } ] }"#,
     );
     let (mut agent, mut person) = (no_agent(), Scripted::new(&["yes", "no"]));
@@ -257,7 +188,7 @@ fn an_agent_behind_a_command_fixes_its_way() {
     let folder = tempfile::tempdir().expect("a folder");
     let path = folder.path().to_owned();
     let plan = plan(
-        r#"{ "$schema": "vpf/1", "wish": "Built",
+        r#"{ "$schema": "vpf/1.1", "wish": "Built",
              "steps": [
                { "id": "build", "do": "Build it.", "by": "algorithm",
                  "run": "test -f ready.txt && echo built || { echo ready.txt is missing; exit 1; }",
@@ -283,9 +214,9 @@ fn an_agent_behind_a_command_fixes_its_way() {
     let requests = requests.borrow();
     assert_eq!(requests.len(), 1);
     assert!(
-        requests[0].1.contains("ready.txt is missing"),
+        requests[0].prompt.contains("ready.txt is missing"),
         "{}",
-        requests[0].1
+        requests[0].prompt
     );
 }
 
@@ -293,7 +224,7 @@ fn an_agent_behind_a_command_fixes_its_way() {
 fn the_person_answers_and_approves() {
     let folder = tempfile::tempdir().expect("a folder");
     let plan = plan(
-        r#"{ "$schema": "vpf/1", "wish": "A letter",
+        r#"{ "$schema": "vpf/1.1", "wish": "A letter",
              "steps": [
                { "id": "to", "do": "Who is it for?", "by": "person" },
                { "id": "letter", "do": "Write a letter to {{to}}.", "by": "agent",
@@ -306,8 +237,12 @@ fn the_person_answers_and_approves() {
 
     assert_eq!(record.outcome, Outcome::Done);
     assert_eq!(record.steps[0].answer.as_deref(), Some("Ana"));
-    assert!(requests.borrow()[0].1.contains("Write a letter to Ana."));
-    assert!(requests.borrow()[1].1.contains("too short"));
+    assert!(
+        requests.borrow()[0]
+            .prompt
+            .contains("Write a letter to Ana.")
+    );
+    assert!(requests.borrow()[1].prompt.contains("too short"));
     assert!(
         person
             .heard
@@ -321,7 +256,7 @@ fn the_person_answers_and_approves() {
 fn a_person_who_does_not_answer_stops_the_run() {
     let folder = tempfile::tempdir().expect("a folder");
     let plan = plan(
-        r#"{ "$schema": "vpf/1", "wish": "A name",
+        r#"{ "$schema": "vpf/1.1", "wish": "A name",
              "steps": [ { "id": "name", "do": "Say a name.", "by": "person" } ] }"#,
     );
     let (mut agent, mut person) = (no_agent(), Scripted::default());
@@ -335,12 +270,12 @@ fn another_plan_runs_as_a_step() {
     let folder = tempfile::tempdir().expect("a folder");
     fs::write(
         folder.path().join("greet.vpf.json"),
-        r#"{ "$schema": "vpf/1", "wish": "A greeting",
+        r#"{ "$schema": "vpf/1.1", "wish": "A greeting",
              "steps": [ { "id": "hello", "do": "Greet.", "by": "algorithm", "run": "echo hello {{asked}}" } ] }"#,
     )
     .expect("a plan");
     let plan = plan(
-        r#"{ "$schema": "vpf/1", "wish": "Greeted",
+        r#"{ "$schema": "vpf/1.1", "wish": "Greeted",
              "steps": [
                { "id": "greet", "do": "Ana", "by": "plan", "plan": "greet" },
                { "id": "loud", "do": "Shout it.", "by": "algorithm", "run": "echo {{greet}}!" }
@@ -359,13 +294,13 @@ fn a_missing_or_looping_plan_stops_the_run() {
     let folder = tempfile::tempdir().expect("a folder");
     fs::write(
         folder.path().join("again.vpf.json"),
-        r#"{ "$schema": "vpf/1", "wish": "Again",
+        r#"{ "$schema": "vpf/1.1", "wish": "Again",
              "steps": [ { "id": "again", "do": "Again.", "by": "plan", "plan": "again" } ] }"#,
     )
     .expect("a plan");
     for name in ["none", "again"] {
         let plan = plan(&format!(
-            r#"{{ "$schema": "vpf/1", "wish": "W", "steps": [ {{ "id": "a", "do": "A.", "by": "plan", "plan": "{name}" }} ] }}"#
+            r#"{{ "$schema": "vpf/1.1", "wish": "W", "steps": [ {{ "id": "a", "do": "A.", "by": "plan", "plan": "{name}" }} ] }}"#
         ));
         let (mut agent, mut person) = (no_agent(), Scripted::default());
         let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
@@ -380,7 +315,7 @@ fn a_missing_or_looping_plan_stops_the_run() {
 fn the_run_stops_at_its_time() {
     let folder = tempfile::tempdir().expect("a folder");
     let plan = plan(
-        r#"{ "$schema": "vpf/1", "wish": "Slow",
+        r#"{ "$schema": "vpf/1.1", "wish": "Slow",
              "steps": [ { "id": "wait", "do": "Wait.", "by": "algorithm", "run": "sleep 5" } ] }"#,
     );
     let (mut agent, mut person) = (no_agent(), Scripted::default());
@@ -400,7 +335,7 @@ fn the_run_stops_at_its_time() {
 fn the_run_stops_at_its_cost() {
     let folder = tempfile::tempdir().expect("a folder");
     let plan = plan(
-        r#"{ "$schema": "vpf/1", "wish": "Cheap", "limits": { "cost": 1, "repeats": 9 },
+        r#"{ "$schema": "vpf/1.1", "wish": "Cheap", "limits": { "cost": 1, "repeats": 9 },
              "steps": [ { "id": "a", "do": "A.", "by": "agent",
                           "proof": { "by": "algorithm", "run": "exit 1" } } ] }"#,
     );
@@ -423,7 +358,7 @@ fn the_run_stops_at_its_cost() {
 fn an_unmeasured_cost_is_told() {
     let folder = tempfile::tempdir().expect("a folder");
     let plan = plan(
-        r#"{ "$schema": "vpf/1", "wish": "Cheap", "limits": { "cost": 1 },
+        r#"{ "$schema": "vpf/1.1", "wish": "Cheap", "limits": { "cost": 1 },
              "steps": [ { "id": "a", "do": "A.", "by": "agent", "proof": { "by": "person" } } ] }"#,
     );
     let (mut agent, _) = agent(|_, _| AgentAnswer {
@@ -442,7 +377,7 @@ fn an_unmeasured_cost_is_told() {
 fn records_are_kept_and_the_month_is_kept_to() {
     let folder = tempfile::tempdir().expect("a folder");
     let plan = plan(
-        r#"{ "$schema": "vpf/1", "wish": "Monthly", "limits": { "month": 10 },
+        r#"{ "$schema": "vpf/1.1", "wish": "Monthly", "limits": { "month": 10 },
              "steps": [ { "id": "a", "do": "A.", "by": "agent", "proof": { "by": "person" } } ] }"#,
     );
     let run = |folder: &Path, person: &mut Scripted| {

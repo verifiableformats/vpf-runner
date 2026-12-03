@@ -17,24 +17,65 @@ fn a_schedule_starts_on_its_next_day_and_time() {
     let days = [Day::Mon, Day::Wed];
 
     assert_eq!(
-        next_schedule(&days, "11:00", &now),
+        next_schedule(&days, &[], "11:00", &now),
         at("2026-11-30T11:00:00+00:00[UTC]")
     );
     assert_eq!(
-        next_schedule(&days, "09:00", &now),
+        next_schedule(&days, &[], "09:00", &now),
         at("2026-12-02T09:00:00+00:00[UTC]")
     );
     assert_eq!(
-        next_schedule(&days, "10:00", &now),
+        next_schedule(&days, &[], "10:00", &now),
         at("2026-12-02T10:00:00+00:00[UTC]")
     );
     assert_eq!(
-        next_schedule(&[Day::Mon], "09:30", &now),
+        next_schedule(&[Day::Mon], &[], "09:30", &now),
         at("2026-12-07T09:30:00+00:00[UTC]")
     );
     assert_eq!(
-        next_schedule(&[Day::Sun], "23:59", &now),
+        next_schedule(&[Day::Sun], &[], "23:59", &now),
         at("2026-12-06T23:59:00+00:00[UTC]")
+    );
+}
+
+#[test]
+fn a_schedule_by_dates_starts_on_the_last_day_of_a_short_month_once() {
+    // April has 30 days: 30 and 31 both fall on April 30, which runs once.
+    let now = at("2027-04-10T10:00:00+00:00[UTC]");
+    assert_eq!(
+        next_schedule(&[], &[31], "09:00", &now),
+        at("2027-04-30T09:00:00+00:00[UTC]")
+    );
+    assert_eq!(
+        next_schedule(
+            &[],
+            &[30, 31],
+            "09:00",
+            &at("2027-04-30T10:00:00+00:00[UTC]")
+        ),
+        at("2027-05-30T09:00:00+00:00[UTC]")
+    );
+    assert_eq!(
+        next_schedule(&[], &[5], "08:00", &at("2027-12-20T10:00:00+00:00[UTC]")),
+        at("2028-01-05T08:00:00+00:00[UTC]")
+    );
+    assert_eq!(
+        next_schedule(&[], &[29], "08:00", &at("2027-02-01T10:00:00+00:00[UTC]")),
+        at("2027-02-28T08:00:00+00:00[UTC]")
+    );
+}
+
+#[test]
+fn a_schedule_by_days_and_dates_starts_on_either() {
+    // 2027-04-10 is a Saturday.
+    let now = at("2027-04-10T10:00:00+00:00[UTC]");
+    assert_eq!(
+        next_schedule(&[Day::Mon], &[11], "09:00", &now),
+        at("2027-04-11T09:00:00+00:00[UTC]")
+    );
+    assert_eq!(
+        next_schedule(&[Day::Sun], &[20], "09:00", &now),
+        at("2027-04-11T09:00:00+00:00[UTC]")
     );
 }
 
