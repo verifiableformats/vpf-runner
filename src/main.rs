@@ -8,10 +8,12 @@ use std::thread;
 use std::time::Duration;
 
 use clap::Parser;
-use jiff::Zoned;
+use jiff::{Timestamp, Zoned};
 use vpf::{By, Plan, Prover, Start};
 use vpf_runner::start::{Snapshot, next_schedule};
-use vpf_runner::{CommandAgent, Outcome, Person, Runner, Terminal, names_asked as names_asked_in};
+use vpf_runner::{
+    CommandAgent, Moment, Outcome, Person, Runner, Terminal, names_asked as names_asked_in,
+};
 
 /// Run a plan in the Verifiable Plan Format (VPF), step by step, proving each step.
 #[derive(Parser)]
@@ -48,17 +50,52 @@ fn names_asked(plan: &Plan) -> bool {
     plan.steps.iter().any(|step| {
         let mut texts = vec![step.what.as_str()];
         texts.extend(step.run.as_deref());
+        texts.extend(step.agent.as_deref());
+        texts.extend(
+            step.person
+                .iter()
+                .flat_map(vpf::Ids::list)
+                .map(String::as_str),
+        );
         for proof in step.proofs() {
             texts.extend(
-                [&proof.run, &proof.check, &proof.ask]
+                [&proof.run, &proof.check, &proof.ask, &proof.agent]
                     .into_iter()
                     .flatten()
+                    .map(String::as_str),
+            );
+            texts.extend(
+                proof
+                    .person
+                    .iter()
+                    .flat_map(vpf::Ids::list)
                     .map(String::as_str),
             );
             texts.extend(proof.needs().iter().map(vpf::Need::path));
         }
         texts.into_iter().any(names_asked_in)
     })
+}
+
+/// The dates the plan writes that have already passed, in words.
+fn passed_dates(plan: &Plan, now: Timestamp) -> Vec<String> {
+    let mut dates: Vec<(String, String)> = Vec::new();
+    if let Some(deadline) = plan.limits().deadline {
+        dates.push(("the run's deadline".to_owned(), deadline));
+    }
+    for step in &plan.steps {
+        if let Some(deadline) = &step.deadline {
+            dates.push((format!("the deadline of {}", step.id), deadline.clone()));
+        }
+        if let Some(not_before) = &step.not_before {
+            dates.push((format!("the start of {}", step.id), not_before.clone()));
+        }
+    }
+    dates
+        .into_iter()
+        .filter(|(_, text)| matches!(Moment::read(text), Some(Moment::At(at)) if at < now))
+        .map(|(what, text)| format!("{what}, {text}"))
+        .collect()
 }
 
 fn name_of(file: &Path) -> String {
@@ -116,9 +153,9 @@ fn serve(
     let mut done = true;
     match start {
         Start::Asked | Start::Request => done = run_once(person),
-        Start::Schedule { days, time } => {
+        Start::Schedule { days, dates, time } => {
             for _ in 0..most {
-                wait_until(person, &next_schedule(&days, &time, &Zoned::now()));
+                wait_until(person, &next_schedule(&days, &dates, &time, &Zoned::now()));
                 done = run_once(person);
             }
         }
@@ -178,9 +215,20 @@ fn main() -> ExitCode {
     let mut agent = CommandAgent::new(agent_line);
     let start = plan.start();
 
+    let passed = passed_dates(&plan, Timestamp::now());
+    if !passed.is_empty() {
+        person.tell(&format!(
+            "These dates of the plan have already passed: {}.",
+            passed.join("; ")
+        ));
+    }
+
     let mut asked = cli.asked.clone();
     if asked.is_none() && start == Start::Asked && names_asked(&plan) {
-        asked = person.answer("What do you ask?");
+        asked = person.answer(&vpf_runner::Ask {
+            question: "What do you ask?".to_owned(),
+            ..vpf_runner::Ask::default()
+        });
         if asked.is_none() {
             println!("Stopped: nothing was asked.");
             return ExitCode::from(1);

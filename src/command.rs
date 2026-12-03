@@ -68,13 +68,13 @@ fn stop(child: &mut Child) {
 ///
 /// # Errors
 ///
-/// [`TimeOver`] when the deadline passes first. A command that cannot start ends as refused.
+/// [`TimeOver`] when the deadline, if any, passes first. A command that cannot start ends as refused.
 pub fn run(
     line: &str,
     folder: &Path,
     variables: &[(&str, String)],
     input: &str,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<Ended, TimeOver> {
     let mut command = shell(line);
     command
@@ -117,7 +117,7 @@ pub fn run(
                     err: text(err),
                 });
             }
-            Ok(None) if Instant::now() >= deadline => {
+            Ok(None) if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
                 stop(&mut child);
                 return Err(TimeOver);
             }

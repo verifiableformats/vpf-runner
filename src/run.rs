@@ -1,6 +1,7 @@
-//! A run: the steps in order, each proven before the next starts.
+//! A run: each step starts when the steps it waits for are done and its time has come, and passes when its
+//! proofs pass.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,15 +12,26 @@ use vpf::{By, OnFail, Plan, Proof, Prover, Step, Tool};
 
 use crate::agent::{Agent, AgentRequest, Role};
 use crate::command::{self, TimeOver};
-use crate::fill::fill;
+use crate::fill::{fill, text};
 use crate::folder;
 use crate::needs::{describe, meets};
-use crate::person::{Person, Verdict};
+use crate::person::{Ask, Person, Verdict};
 use crate::record::{
-    Attempt, Decision, Outcome, ProofRecord, Record, StepRecord, spent_this_month,
+    Attempt, Decision, ItemRecord, Outcome, ProofRecord, Record, StepRecord, spent_this_month,
 };
+use crate::time::{Clock, Moment, SystemClock, words};
 
 const ALL_TOOLS: [&str; 5] = ["read", "write", "commands", "internet", "screen"];
+
+/// Before a step is done for more items than this, the person is asked.
+const MANY_ITEMS: usize = 200;
+
+/// What the person may do when a step passes its deadline.
+const LATE: [&str; 3] = [
+    "wait until a later deadline",
+    "go on without it",
+    "stop the run",
+];
 
 fn tool_name(tool: Tool) -> &'static str {
     match tool {
@@ -51,17 +63,67 @@ fn prover_name(by: Prover) -> &'static str {
 /// Why a run stops.
 type Stop = String;
 
+/// The texts references name: `asked`, the answers of the steps done, and `item`.
+type Values = HashMap<String, String>;
+
+/// Where a step stands in a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    /// Not done: waiting, or to be done again.
+    Open,
+    /// Its work is done and every proof passed.
+    Passed,
+    /// Not on the path taken, or left out by the person.
+    Skipped,
+}
+
+/// What the run knows of one step.
+#[derive(Clone, Debug)]
+struct Progress {
+    state: State,
+    answer: String,
+    done: Option<Timestamp>,
+    /// Refused attempts since the person last said to go on.
+    refused: u32,
+    /// The last answer and the points against it, when its work was sent back.
+    again: Option<(String, String)>,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self {
+            state: State::Open,
+            answer: String::new(),
+            done: None,
+            refused: 0,
+            again: None,
+        }
+    }
+}
+
+/// How a step's work ended.
+enum Ended {
+    Passed(String),
+    /// The person went on without it.
+    LeftOut,
+    /// A proof refused it and sent the work back to these earlier steps.
+    Back {
+        to: Vec<String>,
+        points: String,
+    },
+}
+
 /// Runs plans in a folder, with an agent and a person.
 pub struct Runner<'a> {
     folder: PathBuf,
     plans: PathBuf,
     agent: &'a mut dyn Agent,
     person: &'a mut dyn Person,
+    clock: Box<dyn Clock + 'a>,
     time_cap: Option<Duration>,
     name: Option<String>,
     // What one run has used so far.
-    deadline: Instant,
-    minutes: u32,
+    end: Option<Timestamp>,
     repeats: u32,
     cost: f64,
     cost_limit: Option<f64>,
@@ -69,7 +131,6 @@ pub struct Runner<'a> {
     told_unmeasured: bool,
     decisions: Vec<Decision>,
     stack: Vec<String>,
-    header: String,
 }
 
 impl<'a> Runner<'a> {
@@ -80,10 +141,10 @@ impl<'a> Runner<'a> {
             plans: folder.to_owned(),
             agent,
             person,
+            clock: Box::new(SystemClock),
             time_cap: None,
             name: None,
-            deadline: Instant::now(),
-            minutes: 60,
+            end: None,
             repeats: 3,
             cost: 0.0,
             cost_limit: None,
@@ -91,7 +152,6 @@ impl<'a> Runner<'a> {
             told_unmeasured: false,
             decisions: Vec::new(),
             stack: Vec::new(),
-            header: String::new(),
         }
     }
 
@@ -107,6 +167,12 @@ impl<'a> Runner<'a> {
         self
     }
 
+    /// Reads and waits on this clock instead of the computer's.
+    pub fn clock(&mut self, clock: Box<dyn Clock + 'a>) -> &mut Self {
+        self.clock = clock;
+        self
+    }
+
     /// Keeps a record of each run in the folder's `.vpf/runs`, under the plan's name, and keeps to the plan's
     /// `limits.month` across them.
     pub fn keep_records(&mut self, name: &str) -> &mut Self {
@@ -116,14 +182,21 @@ impl<'a> Runner<'a> {
 
     /// Runs a plan that has no problems, started with `asked`.
     pub fn run(&mut self, plan: &Plan, asked: &str) -> Record {
-        let started = Timestamp::now();
+        let started = self.clock.now();
         let limits = plan.limits();
-        self.minutes = limits.minutes.unwrap_or(60);
-        let mut time = Duration::from_secs(u64::from(self.minutes) * 60);
+        self.end = limits
+            .deadline
+            .as_deref()
+            .and_then(Moment::read)
+            .map(|deadline| deadline.from(started));
         if let Some(cap) = self.time_cap {
-            time = time.min(cap);
+            let cap = started
+                .saturating_add(
+                    jiff::SignedDuration::try_from(cap).unwrap_or(jiff::SignedDuration::MAX),
+                )
+                .unwrap_or(Timestamp::MAX);
+            self.end = Some(self.end.map_or(cap, |end| end.min(cap)));
         }
-        self.deadline = Instant::now() + time;
         self.repeats = limits.repeats.unwrap_or(3).max(1);
         self.cost = 0.0;
         self.cost_limit = limits.cost;
@@ -152,7 +225,7 @@ impl<'a> Runner<'a> {
             wish: plan.wish.clone(),
             asked: asked.to_owned(),
             started,
-            ended: Timestamp::now(),
+            ended: self.clock.now(),
             outcome,
             cost: self.cost,
             cost_unmeasured: self.unmeasured,
@@ -177,44 +250,135 @@ impl<'a> Runner<'a> {
         record
     }
 
-    /// Runs the steps of a plan in order. The answer of the last step when they all pass.
+    /// Runs the steps of a plan, each when the steps it waits for are done and its time has come. The answer of
+    /// the last step when they are all done.
     fn steps(
         &mut self,
         plan: &Plan,
         asked: &str,
         records: &mut Vec<StepRecord>,
     ) -> Result<String, Stop> {
-        let mut answers = HashMap::from([("asked".to_owned(), asked.to_owned())]);
-        let mut last = String::new();
-        for (number, step) in plan.steps.iter().enumerate() {
-            let header = format!(
-                "Step {} · {}: {}",
-                number + 1,
-                step.id,
-                fill(&step.what, &answers)
-            );
-            // A person's step is its own question, so it is not told twice.
-            if step.by == By::Person {
-                self.header = header;
-            } else {
-                self.person.tell(&header);
+        let started = self.clock.now();
+        let graph = Graph::of(plan);
+        let mut progress = vec![Progress::default(); plan.steps.len()];
+        records.extend(plan.steps.iter().map(|step| StepRecord::new(&step.id)));
+
+        loop {
+            self.within_limits()?;
+            match self.look(plan, &graph, &mut progress, records, started) {
+                Look::Start(number) => {
+                    let skipped: HashSet<String> = progress
+                        .iter()
+                        .zip(&plan.steps)
+                        .filter(|(step, _)| step.state == State::Skipped)
+                        .map(|(_, step)| step.id.clone())
+                        .collect();
+                    let mut values = Values::from([("asked".to_owned(), asked.to_owned())]);
+                    for &wait in &graph.all_waits[number] {
+                        values.insert(plan.steps[wait].id.clone(), progress[wait].answer.clone());
+                    }
+                    let ended = self.step(
+                        plan,
+                        number,
+                        &values,
+                        &skipped,
+                        &mut progress[number],
+                        &mut records[number],
+                    )?;
+                    let now = self.clock.now();
+                    if let Some(told) = settle(
+                        &graph,
+                        &mut progress,
+                        &mut records[number],
+                        number,
+                        ended,
+                        now,
+                    ) {
+                        self.person.tell(&told);
+                    }
+                }
+                Look::Again => {}
+                Look::Wait(at, number) => {
+                    self.person.tell(&format!(
+                        "Waiting until {} for the step {}.",
+                        words(at),
+                        plan.steps[number].id
+                    ));
+                    let until = self.end.map_or(at, |end| end.min(at));
+                    self.clock.wait_until(until);
+                }
+                Look::Done => break,
+                Look::Stuck => return Err("no step can start".to_owned()),
             }
-            let mut record = StepRecord {
-                id: step.id.clone(),
-                answer: None,
-                attempts: Vec::new(),
-            };
-            let result = self.step(plan, step, &answers, &mut record);
-            records.push(record);
-            last = result?;
-            answers.insert(step.id.clone(), last.clone());
         }
-        Ok(last)
+        Ok(progress
+            .last()
+            .map(|last| last.answer.clone())
+            .unwrap_or_default())
+    }
+
+    /// Finds the first step that may start, skipping the steps whose path was not taken on the way.
+    fn look(
+        &mut self,
+        plan: &Plan,
+        graph: &Graph,
+        progress: &mut [Progress],
+        records: &mut [StepRecord],
+        started: Timestamp,
+    ) -> Look {
+        let now = self.clock.now();
+        let mut soonest: Option<(Timestamp, usize)> = None;
+        let mut changed = false;
+        for (number, step) in plan.steps.iter().enumerate() {
+            if progress[number].state != State::Open
+                || graph.waits[number]
+                    .iter()
+                    .any(|&wait| progress[wait].state == State::Open)
+            {
+                continue;
+            }
+            if let Some((on, answer)) = step.when.as_ref().and_then(|when| when.iter().next()) {
+                let chose = &progress[graph.index[on.as_str()]];
+                if chose.state == State::Skipped || chose.answer != *answer {
+                    progress[number] = Progress {
+                        state: State::Skipped,
+                        done: Some(now),
+                        ..Progress::default()
+                    };
+                    records[number].skipped = true;
+                    self.person.tell(&format!(
+                        "Step {} · {}: skipped, since {on} did not answer {answer}.",
+                        number + 1,
+                        step.id
+                    ));
+                    changed = true;
+                    continue;
+                }
+            }
+            if let Some(at) = not_before(step, &graph.waits[number], progress, started) {
+                if at > now {
+                    if soonest.is_none_or(|(soonest, _)| at < soonest) {
+                        soonest = Some((at, number));
+                    }
+                    continue;
+                }
+            }
+            return Look::Start(number);
+        }
+        if changed {
+            Look::Again
+        } else if progress.iter().all(|step| step.state != State::Open) {
+            Look::Done
+        } else if let Some((at, number)) = soonest {
+            Look::Wait(at, number)
+        } else {
+            Look::Stuck
+        }
     }
 
     fn within_limits(&self) -> Result<(), Stop> {
-        if Instant::now() >= self.deadline {
-            return Err(self.time_over());
+        if self.end.is_some_and(|end| self.clock.now() >= end) {
+            return Err(Self::time_over());
         }
         match self.cost_limit {
             Some(limit) if self.cost >= limit => Err(format!(
@@ -225,36 +389,161 @@ impl<'a> Runner<'a> {
         }
     }
 
-    fn time_over(&self) -> Stop {
-        format!(
-            "the run reached its time limit of {} minutes, or the runner's own",
-            self.minutes
-        )
+    fn time_over() -> Stop {
+        "the run reached its deadline, or the runner's own time limit".to_owned()
     }
 
-    /// Does one step until its proofs pass, or the run stops.
+    /// When the run's time is over, on the computer's own clock, for commands and agents to stop by.
+    fn instant(&self) -> Option<Instant> {
+        let left = self.end?.duration_since(self.clock.now());
+        Some(Instant::now() + Duration::try_from(left).unwrap_or(Duration::ZERO))
+    }
+
+    /// Does one step, for each of its items when it has them.
     fn step(
         &mut self,
         plan: &Plan,
-        step: &Step,
-        answers: &HashMap<String, String>,
+        number: usize,
+        values: &Values,
+        skipped: &HashSet<String>,
+        progress: &mut Progress,
         record: &mut StepRecord,
-    ) -> Result<String, Stop> {
-        let mut refused = 0;
-        let mut last: Option<(String, String)> = None;
+    ) -> Result<Ended, Stop> {
+        let step = &plan.steps[number];
+        let header = |values: &Values| {
+            let item = values
+                .get("item")
+                .map(|item| format!(" ({item})"))
+                .unwrap_or_default();
+            format!(
+                "Step {} · {}{item}: {}",
+                number + 1,
+                step.id,
+                fill(&step.what, values)
+            )
+        };
+        let started = self.clock.now();
+        let Some(list) = &step.for_each else {
+            let header = header(values);
+            // A person's step is its own question, so it is not told twice.
+            if step.by != By::Person {
+                self.person.tell(&header);
+            }
+            let again = progress.again.take();
+            return self.work_until_proven(
+                plan,
+                step,
+                &header,
+                values,
+                skipped,
+                again,
+                &mut progress.refused,
+                started,
+                &mut record.attempts,
+            );
+        };
+
+        let items = items(values.get(list).map_or("", String::as_str));
+        if items.len() > MANY_ITEMS {
+            let asked = format!(
+                "The step {} is done for each of {} items. Go on?",
+                step.id,
+                items.len()
+            );
+            if !self.decide(&step.id, asked) {
+                return Err(format!(
+                    "the person did not go on with the {} items of the step {}",
+                    items.len(),
+                    step.id
+                ));
+            }
+        }
+        // Work sent back to this step goes to every item, with the points against it.
+        let again = progress.again.take().map(|(_, points)| points);
+        let mut answers = Vec::new();
+        for (place, item) in items.into_iter().enumerate() {
+            let mut values = values.clone();
+            values.insert("item".to_owned(), item.clone());
+            let header = header(&values);
+            if step.by != By::Person {
+                self.person.tell(&header);
+            }
+            // An item done again keeps its earlier attempts.
+            if record.items.get(place).is_none_or(|kept| kept.item != item) {
+                record.items.truncate(place);
+                record.items.push(ItemRecord {
+                    item,
+                    answer: None,
+                    attempts: Vec::new(),
+                });
+            }
+            let done = &mut record.items[place];
+            let sent_back = again
+                .clone()
+                .map(|points| (done.answer.take().unwrap_or_default(), points));
+            let mut refused = 0;
+            let ended = self.work_until_proven(
+                plan,
+                step,
+                &header,
+                &values,
+                skipped,
+                sent_back,
+                &mut refused,
+                started,
+                &mut done.attempts,
+            )?;
+            match ended {
+                Ended::Passed(answer) => {
+                    done.answer = Some(answer.clone());
+                    answers.push(serde_json::Value::String(answer));
+                }
+                Ended::LeftOut | Ended::Back { .. } => return Ok(Ended::LeftOut),
+            }
+        }
+        Ok(Ended::Passed(serde_json::Value::Array(answers).to_string()))
+    }
+
+    /// Does a step's work, or an item's, until its proofs pass, the person goes on without it, or a proof sends
+    /// the work back to earlier steps.
+    #[allow(clippy::too_many_arguments)]
+    fn work_until_proven(
+        &mut self,
+        plan: &Plan,
+        step: &Step,
+        header: &str,
+        values: &Values,
+        skipped: &HashSet<String>,
+        mut last: Option<(String, String)>,
+        refused: &mut u32,
+        started: Timestamp,
+        attempts: &mut Vec<Attempt>,
+    ) -> Result<Ended, Stop> {
         let mut fixing: Option<String> = None;
+        let mut deadline = step
+            .deadline
+            .as_deref()
+            .and_then(Moment::read)
+            .map(|deadline| deadline.from(started));
         loop {
             self.within_limits()?;
-            let mut attempt = Attempt {
-                by: by_name(step.by),
-                answer: None,
-                proofs: Vec::new(),
-                steps: Vec::new(),
+            if let Some(end) = deadline.filter(|end| self.clock.now() >= *end) {
+                match self.late(step, end)? {
+                    Some(later) => deadline = Some(later),
+                    None => return Ok(Ended::LeftOut),
+                }
+            }
+            let mut attempt = Attempt::by(by_name(step.by));
+            let worker = match step.by {
+                By::Agent => self.agent_named(step, step.agent.as_deref(), values, None)?,
+                _ => None,
             };
             let work = self.work(
                 plan,
                 step,
-                answers,
+                header,
+                values,
+                worker.as_deref(),
                 last.as_ref(),
                 fixing.as_deref(),
                 &mut attempt,
@@ -262,88 +551,296 @@ impl<'a> Runner<'a> {
             let answer = match work {
                 Ok(answer) => answer,
                 Err(reason) => {
-                    record.attempts.push(attempt);
+                    attempts.push(attempt);
                     return Err(reason);
                 }
             };
-            let mut points = attempt
-                .proofs
-                .iter()
-                .find(|proof| !proof.passed)
-                .and_then(|proof| proof.points.clone());
-            if points.is_none() {
-                let mut own = answers.clone();
-                own.insert(step.id.clone(), answer.clone());
-                for proof in step.proofs() {
-                    let proved = self.prove(plan, step, proof, &own, &answer);
-                    let proved = match proved {
-                        Ok(proved) => proved,
-                        Err(reason) => {
-                            record.attempts.push(attempt);
-                            return Err(reason);
-                        }
-                    };
-                    let passed = proved.passed;
-                    let against = proved.points.clone();
-                    attempt.proofs.push(proved);
-                    if !passed {
-                        points = Some(against.unwrap_or_default());
-                        break;
-                    }
+            let answer = match &step.choices {
+                Some(_) => answer.trim().to_owned(),
+                None => answer,
+            };
+            let points = match self.judge(
+                plan,
+                step,
+                values,
+                skipped,
+                &answer,
+                worker.as_deref(),
+                &mut attempt,
+            ) {
+                Ok(points) => points,
+                Err(reason) => {
+                    attempts.push(attempt);
+                    return Err(reason);
                 }
-            }
-            record.attempts.push(attempt);
+            };
+            let back = attempt.back.clone();
+            attempts.push(attempt);
             let Some(points) = points else {
-                record.answer = Some(answer.clone());
-                return Ok(answer);
+                return Ok(Ended::Passed(answer));
             };
 
             self.person.tell(&format!("Refused: {points}"));
-            refused += 1;
+            *refused += 1;
+            if *refused >= self.repeats {
+                let asked = format!(
+                    "The step {} was refused {} times. The last points against it: {points}\nGo on?",
+                    step.id, *refused
+                );
+                if !self.decide(&step.id, asked) {
+                    return Err(format!(
+                        "the person did not go on after the step {} was refused {} times",
+                        step.id, *refused
+                    ));
+                }
+                *refused = 0;
+            }
+            if !back.is_empty() {
+                return Ok(Ended::Back { to: back, points });
+            }
             if step.by == By::Algorithm && step.on_fail == Some(OnFail::Agent) {
                 fixing = Some(points.clone());
             }
-            last = Some((answer, points.clone()));
-            if refused >= self.repeats {
-                let asked = format!(
-                    "The step {} was refused {refused} times. The last points against it: {points}\nGo on?",
-                    step.id
-                );
-                let decided = self.person.decide(&asked);
-                self.decisions.push(Decision {
-                    step: step.id.clone(),
-                    asked,
-                    answer: match decided {
-                        Some(true) => "yes",
-                        Some(false) => "no",
-                        None => "none",
+            last = Some((answer, points));
+        }
+    }
+
+    /// The points against an attempt's answer, or `None` when it stands: the command of an algorithm, the
+    /// choices, then each proof in order until one refuses. A refusal that names earlier steps keeps them in the
+    /// attempt.
+    #[allow(clippy::too_many_arguments)]
+    fn judge(
+        &mut self,
+        plan: &Plan,
+        step: &Step,
+        values: &Values,
+        skipped: &HashSet<String>,
+        answer: &str,
+        worker: Option<&str>,
+        attempt: &mut Attempt,
+    ) -> Result<Option<String>, Stop> {
+        if let Some(points) = attempt
+            .proofs
+            .iter()
+            .find(|proof| !proof.passed)
+            .and_then(|proof| proof.points.clone())
+        {
+            return Ok(Some(points));
+        }
+        if let Some(choices) = step
+            .choices
+            .as_ref()
+            .filter(|choices| !choices.iter().any(|choice| choice == answer))
+        {
+            let listed = choices.join(", ");
+            let against = format!("The answer must be exactly one of: {listed}. It was: {answer}");
+            attempt.proofs.push(ProofRecord {
+                by: "algorithm",
+                asked: format!("The answer is one of: {listed}"),
+                passed: false,
+                points: Some(against.clone()),
+            });
+            return Ok(Some(against));
+        }
+        let mut own = values.clone();
+        own.insert(step.id.clone(), answer.to_owned());
+        for proof in step.proofs() {
+            let offered: Vec<String> = proof
+                .back_to
+                .iter()
+                .flatten()
+                .filter(|id| !skipped.contains(*id))
+                .cloned()
+                .collect();
+            let (proved, back) = self.prove(plan, step, proof, &own, answer, worker, &offered)?;
+            let against = (!proved.passed).then(|| proved.points.clone().unwrap_or_default());
+            attempt.proofs.push(proved);
+            if against.is_some() {
+                attempt.back = back;
+                return Ok(against);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Asks the person a yes or no question about a step, and keeps what they decided.
+    fn decide(&mut self, step: &str, asked: String) -> bool {
+        let decided = self.person.decide(&asked);
+        self.decisions.push(Decision {
+            step: step.to_owned(),
+            asked,
+            answer: match decided {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "none",
+            }
+            .to_owned(),
+        });
+        decided == Some(true)
+    }
+
+    /// Asks the person what to do with a step past its deadline: a later deadline, `None` to go on without it, or
+    /// a stop.
+    fn late(&mut self, step: &Step, end: Timestamp) -> Result<Option<Timestamp>, Stop> {
+        let asked = format!(
+            "The step {} reached its deadline, {}, before it passed. What now?",
+            step.id,
+            words(end)
+        );
+        let options = LATE.map(str::to_owned);
+        loop {
+            let chosen = self.person.choose(&asked, &options);
+            self.decisions.push(Decision {
+                step: step.id.clone(),
+                asked: asked.clone(),
+                answer: chosen.map_or("none", |chosen| LATE[chosen]).to_owned(),
+            });
+            match chosen {
+                Some(0) => {
+                    let until = Ask {
+                        question: "Until when? A date such as 2027-03-10T18:00-03:00, or a wait such as P2D."
+                            .to_owned(),
+                        ..Ask::default()
+                    };
+                    let later = self
+                        .person
+                        .answer(&until)
+                        .as_deref()
+                        .and_then(Moment::read)
+                        .map(|later| later.from(self.clock.now()))
+                        .filter(|later| *later > self.clock.now());
+                    if let Some(later) = later {
+                        return Ok(Some(later));
                     }
-                    .to_owned(),
-                });
-                if decided != Some(true) {
+                    self.person.tell("That is not a later time.");
+                }
+                Some(1) => return Ok(None),
+                _ => {
                     return Err(format!(
-                        "the person did not go on after the step {} was refused {refused} times",
+                        "the step {} reached its deadline and the person stopped the run",
                         step.id
                     ));
                 }
-                refused = 0;
             }
         }
     }
 
+    /// The agent a step or proof names, filled. When a reference gives nothing, or the agent would judge its own
+    /// work, the person is asked whom to give it to.
+    fn agent_named(
+        &mut self,
+        step: &Step,
+        named: Option<&str>,
+        values: &Values,
+        worker: Option<&str>,
+    ) -> Result<Option<String>, Stop> {
+        let Some(named) = named else {
+            return Ok(None);
+        };
+        let filled = fill(named, values).trim().to_owned();
+        let question = if filled.is_empty() {
+            format!(
+                "The step {} names its agent by “{named}”, which gives nothing. Which agent should it go to? \
+                 Leave it empty to stop.",
+                step.id
+            )
+        } else if worker.is_some_and(|worker| worker == filled) {
+            format!(
+                "The agent {filled} would judge its own work in the step {}. Which agent should judge it? \
+                 Leave it empty to stop.",
+                step.id
+            )
+        } else {
+            return Ok(Some(filled));
+        };
+        let answer = self
+            .person
+            .answer(&Ask {
+                question: question.clone(),
+                ..Ask::default()
+            })
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        self.decisions.push(Decision {
+            step: step.id.clone(),
+            asked: question,
+            answer: if answer.is_empty() {
+                "none".to_owned()
+            } else {
+                answer.clone()
+            },
+        });
+        if answer.is_empty() || worker.is_some_and(|worker| worker == answer) {
+            return Err(format!(
+                "the person named no agent for the step {}",
+                step.id
+            ));
+        }
+        Ok(Some(answer))
+    }
+
+    /// The people a step or proof names, filled. When a reference gives nothing, the person is asked.
+    fn people(
+        &mut self,
+        step: &Step,
+        ids: Option<&vpf::Ids>,
+        values: &Values,
+    ) -> Result<Vec<String>, Stop> {
+        let mut people = Vec::new();
+        for id in ids.map(vpf::Ids::list).unwrap_or_default() {
+            let filled = fill(id, values).trim().to_owned();
+            if !filled.is_empty() {
+                people.push(filled);
+                continue;
+            }
+            let question = format!(
+                "The step {} names a person by “{id}”, which gives nothing. Whom should it go to? Leave it empty \
+                 to stop.",
+                step.id
+            );
+            let answer = self
+                .person
+                .answer(&Ask {
+                    question: question.clone(),
+                    ..Ask::default()
+                })
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            self.decisions.push(Decision {
+                step: step.id.clone(),
+                asked: question,
+                answer: if answer.is_empty() {
+                    "none".to_owned()
+                } else {
+                    answer.clone()
+                },
+            });
+            if answer.is_empty() {
+                return Err(format!("the person named no one for the step {}", step.id));
+            }
+            people.push(answer);
+        }
+        Ok(people)
+    }
+
     /// Does the work of one attempt. For an algorithm, the command is recorded as the attempt's first proof.
+    #[allow(clippy::too_many_arguments)]
     fn work(
         &mut self,
         plan: &Plan,
         step: &Step,
-        answers: &HashMap<String, String>,
+        header: &str,
+        values: &Values,
+        worker: Option<&str>,
         last: Option<&(String, String)>,
         fixing: Option<&str>,
         attempt: &mut Attempt,
     ) -> Result<String, Stop> {
         match step.by {
             By::Agent => {
-                let prompt = work_prompt(plan, step, answers, last);
+                let prompt = work_prompt(plan, step, values, last);
                 let tools: Vec<&'static str> = match &step.tools {
                     Some(tools) => tools.iter().copied().map(tool_name).collect(),
                     None => ALL_TOOLS.to_vec(),
@@ -352,7 +849,7 @@ impl<'a> Runner<'a> {
                 let answer = self.ask(
                     Role::Work,
                     prompt,
-                    step.agent.as_deref(),
+                    worker,
                     step.model.as_deref(),
                     tools,
                     (!may_write).then(|| {
@@ -366,20 +863,33 @@ impl<'a> Runner<'a> {
                 Ok(answer)
             }
             By::Person => {
+                let people = self.people(step, step.person.as_ref(), values)?;
+                let mut question = header.to_owned();
+                if let Some((answer, points)) = last {
+                    let _ = write!(
+                        question,
+                        "\nYour last answer, “{answer}”, was refused: {points}"
+                    );
+                }
                 let answer = self
                     .person
-                    .answer(&std::mem::take(&mut self.header))
-                    .ok_or_else(|| format!("the person did not answer the step {}", step.id))?;
+                    .answer(&Ask {
+                        question,
+                        people,
+                        choices: step.choices.clone().unwrap_or_default(),
+                        back_to: Vec::new(),
+                    })
+                    .ok_or_else(|| format!("no one answered the step {}", step.id))?;
                 attempt.answer = Some(answer.clone());
                 Ok(answer)
             }
             By::Plan => {
-                let answer = self.other_plan(step, answers, attempt)?;
+                let answer = self.other_plan(step, values, attempt)?;
                 attempt.answer = Some(answer.clone());
                 Ok(answer)
             }
             By::Algorithm => {
-                let line = fill(step.run.as_deref().unwrap_or_default(), answers);
+                let line = fill(step.run.as_deref().unwrap_or_default(), values);
                 if let Some(points) = fixing {
                     attempt.by = "agent";
                     let prompt = fix_prompt(plan, step, &line, points);
@@ -403,8 +913,8 @@ impl<'a> Runner<'a> {
     }
 
     fn command(&self, line: &str) -> Result<command::Ended, Stop> {
-        command::run(line, &self.folder, &[], "", self.deadline)
-            .map_err(|TimeOver| self.time_over())
+        command::run(line, &self.folder, &[], "", self.instant())
+            .map_err(|TimeOver| Self::time_over())
     }
 
     /// Asks the agent. With `guard`, the agent may not change the folder, and the run stops with `guard` if it does.
@@ -425,11 +935,11 @@ impl<'a> Runner<'a> {
             model,
             tools,
             folder: &self.folder,
-            deadline: self.deadline,
+            deadline: self.instant(),
         };
         let answer = self.agent.ask(&request);
-        if Instant::now() >= self.deadline {
-            return Err(self.time_over());
+        if self.end.is_some_and(|end| self.clock.now() >= end) {
+            return Err(Self::time_over());
         }
         let answer = answer?;
         if let (Some(before), Some(guard)) = (before, guard) {
@@ -451,15 +961,18 @@ impl<'a> Runner<'a> {
         Ok(answer.text)
     }
 
-    /// Asks one proof of the work.
+    /// Asks one proof of the work: what it found, and the earlier steps its refusal sends the work back to.
+    #[allow(clippy::too_many_arguments)]
     fn prove(
         &mut self,
         plan: &Plan,
         step: &Step,
         proof: &Proof,
-        answers: &HashMap<String, String>,
+        values: &Values,
         answer: &str,
-    ) -> Result<ProofRecord, Stop> {
+        worker: Option<&str>,
+        offered: &[String],
+    ) -> Result<(ProofRecord, Vec<String>), Stop> {
         let by = prover_name(proof.by);
         let result = |asked: String, points: Option<String>| ProofRecord {
             by,
@@ -470,15 +983,18 @@ impl<'a> Runner<'a> {
         match proof.by {
             Prover::Algorithm => {
                 if let Some(run) = &proof.run {
-                    let line = fill(run, answers);
+                    let line = fill(run, values);
                     let ended = self.command(&line)?;
-                    let points = (!ended.passed).then(|| ended.said());
-                    Ok(result(line, points))
+                    if ended.passed {
+                        return Ok((result(line, None), Vec::new()));
+                    }
+                    let (back, points) = named_first(&ended.said(), offered);
+                    Ok((result(line, Some(points)), back))
                 } else {
                     let needs: Vec<vpf::Need> = proof
                         .needs()
                         .iter()
-                        .map(|need| fill_need(need, answers))
+                        .map(|need| fill_need(need, values))
                         .collect();
                     let asked = needs.iter().map(describe).collect::<Vec<_>>().join("; ");
                     let missing: Vec<String> = needs
@@ -486,16 +1002,17 @@ impl<'a> Runner<'a> {
                         .filter_map(|need| meets(&self.folder, need).err())
                         .collect();
                     let points = (!missing.is_empty()).then(|| missing.join("\n"));
-                    Ok(result(asked, points))
+                    Ok((result(asked, points), Vec::new()))
                 }
             }
             Prover::Agent => {
-                let check = fill(proof.check.as_deref().unwrap_or_default(), answers);
-                let prompt = judge_prompt(plan, step, answers, answer, &check);
+                let judge = self.agent_named(step, proof.agent.as_deref(), values, worker)?;
+                let check = fill(proof.check.as_deref().unwrap_or_default(), values);
+                let prompt = judge_prompt(plan, step, values, answer, &check, offered);
                 let said = self.ask(
                     Role::Judge,
                     prompt,
-                    proof.agent.as_deref(),
+                    judge.as_deref(),
                     proof.model.as_deref(),
                     vec!["read"],
                     Some(format!(
@@ -503,31 +1020,41 @@ impl<'a> Runner<'a> {
                         step.id
                     )),
                 )?;
-                Ok(result(check, verdict(&said)))
+                let points = verdict(&said);
+                let back = points
+                    .as_deref()
+                    .map(|points| named_in_points(points, offered))
+                    .unwrap_or_default();
+                Ok((result(check, points), back))
             }
             Prover::Person => {
-                let asked = match &proof.ask {
-                    Some(ask) if !ask.trim().is_empty() => fill(ask, answers),
+                let people = self.people(step, proof.person.as_ref(), values)?;
+                let question = match &proof.ask {
+                    Some(ask) if !ask.trim().is_empty() => fill(ask, values),
                     _ => format!(
                         "Do you approve the step {}, “{}”? Its answer:\n{answer}\n",
                         step.id,
-                        fill(&step.what, answers)
+                        fill(&step.what, values)
                     ),
                 };
-                match self.person.approve(&asked) {
-                    Some(Verdict::Yes) => Ok(result(asked, None)),
-                    Some(Verdict::No(points)) => {
+                let ask = Ask {
+                    question: question.clone(),
+                    people,
+                    choices: Vec::new(),
+                    back_to: offered.to_vec(),
+                };
+                match self.person.approve(&ask) {
+                    Some(Verdict::Yes) => Ok((result(question, None), Vec::new())),
+                    Some(Verdict::No { points, back }) => {
                         let points = if points.trim().is_empty() {
                             "The person said no.".to_owned()
                         } else {
                             points
                         };
-                        Ok(result(asked, Some(points)))
+                        let back = back.into_iter().filter(|id| offered.contains(id)).collect();
+                        Ok((result(question, Some(points)), back))
                     }
-                    None => Err(format!(
-                        "the person did not answer about the step {}",
-                        step.id
-                    )),
+                    None => Err(format!("no one answered about the step {}", step.id)),
                 }
             }
         }
@@ -537,7 +1064,7 @@ impl<'a> Runner<'a> {
     fn other_plan(
         &mut self,
         step: &Step,
-        answers: &HashMap<String, String>,
+        values: &Values,
         attempt: &mut Attempt,
     ) -> Result<String, Stop> {
         let name = step.plan.clone().unwrap_or_default();
@@ -556,33 +1083,226 @@ impl<'a> Runner<'a> {
             ));
         };
         self.stack.push(name);
-        let asked = fill(&step.what, answers);
+        let asked = fill(&step.what, values);
+        attempt.steps.clear();
         let ended = self.steps(&other, &asked, &mut attempt.steps);
         self.stack.pop();
         ended
     }
 }
 
-fn fill_need(need: &vpf::Need, answers: &HashMap<String, String>) -> vpf::Need {
+/// What the run knows of the order of a plan's steps.
+struct Graph<'p> {
+    index: HashMap<&'p str, usize>,
+    /// The steps each step waits for itself.
+    waits: Vec<Vec<usize>>,
+    /// The steps each step waits for, and the steps those wait for.
+    all_waits: Vec<HashSet<usize>>,
+}
+
+impl<'p> Graph<'p> {
+    fn of(plan: &'p Plan) -> Self {
+        let index: HashMap<&str, usize> = plan
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(number, step)| (step.id.as_str(), number))
+            .collect();
+        let waits: Vec<Vec<usize>> = (0..plan.steps.len())
+            .map(|number| direct_waits(plan, number, &index))
+            .collect();
+        let all_waits = transitive(&waits);
+        Self {
+            index,
+            waits,
+            all_waits,
+        }
+    }
+}
+
+/// What the run may do next.
+enum Look {
+    /// Start this step.
+    Start(usize),
+    /// Look again: steps were skipped.
+    Again,
+    /// Wait until this time, when this step may start.
+    Wait(Timestamp, usize),
+    /// Every step is done.
+    Done,
+    /// No step can start and none waits for a time.
+    Stuck,
+}
+
+/// Keeps how a step ended. When its work went back to earlier steps, opens them again with the points, and every
+/// step between them and it, and says so.
+fn settle(
+    graph: &Graph<'_>,
+    progress: &mut [Progress],
+    record: &mut StepRecord,
+    number: usize,
+    ended: Ended,
+    now: Timestamp,
+) -> Option<String> {
+    match ended {
+        Ended::Passed(answer) => {
+            record.answer = Some(answer.clone());
+            let step = &mut progress[number];
+            step.state = State::Passed;
+            step.answer = answer;
+            step.done = Some(now);
+            step.again = None;
+            None
+        }
+        Ended::LeftOut => {
+            record.skipped = true;
+            let step = &mut progress[number];
+            step.state = State::Skipped;
+            step.answer = String::new();
+            step.done = Some(now);
+            None
+        }
+        Ended::Back { to, points } => {
+            let chosen: Vec<usize> = to.iter().map(|id| graph.index[id.as_str()]).collect();
+            for (other, again) in progress.iter_mut().enumerate() {
+                let between = graph.all_waits[number].contains(&other)
+                    && chosen
+                        .iter()
+                        .any(|&one| graph.all_waits[other].contains(&one));
+                if chosen.contains(&other) {
+                    again.state = State::Open;
+                    again.again = Some((again.answer.clone(), points.clone()));
+                } else if between {
+                    again.state = State::Open;
+                    again.again = None;
+                }
+            }
+            Some(format!("The work goes back to {}.", to.join(", ")))
+        }
+    }
+}
+
+/// When a step may start, when it has `not_before`: a date, or a wait from when the steps it waits for are done,
+/// or from the start of the run.
+fn not_before(
+    step: &Step,
+    waits: &[usize],
+    progress: &[Progress],
+    started: Timestamp,
+) -> Option<Timestamp> {
+    let moment = Moment::read(step.not_before.as_deref()?)?;
+    let from = waits
+        .iter()
+        .filter_map(|&wait| progress[wait].done)
+        .max()
+        .unwrap_or(started);
+    Some(moment.from(from))
+}
+
+/// The steps a step waits for itself: its `after`, or the step written before it.
+fn direct_waits(plan: &Plan, number: usize, index: &HashMap<&str, usize>) -> Vec<usize> {
+    match &plan.steps[number].after {
+        Some(after) => after
+            .iter()
+            .filter_map(|id| index.get(id.as_str()).copied())
+            .collect(),
+        None => number.checked_sub(1).into_iter().collect(),
+    }
+}
+
+/// For each step, every step it waits for, and every step those wait for.
+fn transitive(waits: &[Vec<usize>]) -> Vec<HashSet<usize>> {
+    let mut all: Vec<HashSet<usize>> = Vec::with_capacity(waits.len());
+    // A step waits only for steps written before it, so theirs are known first.
+    for direct in waits {
+        let mut set = HashSet::new();
+        for &wait in direct {
+            set.insert(wait);
+            set.extend(all[wait].iter().copied());
+        }
+        all.push(set);
+    }
+    all
+}
+
+/// The items of an answer: the items of a JSON array, or each line that is not blank.
+fn items(answer: &str) -> Vec<String> {
+    if let Ok(serde_json::Value::Array(list)) = serde_json::from_str(answer.trim()) {
+        return list.iter().map(text).collect();
+    }
+    answer
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A command's refusal: the offered steps it names, one per line, at the start of what it wrote, and the rest.
+fn named_first(said: &str, offered: &[String]) -> (Vec<String>, String) {
+    let mut back = Vec::new();
+    let mut lines = said.lines().peekable();
+    while let Some(line) = lines.peek() {
+        let id = line.trim();
+        if offered.iter().any(|offered| offered == id) {
+            if !back.iter().any(|named: &String| named == id) {
+                back.push(id.to_owned());
+            }
+            lines.next();
+        } else {
+            break;
+        }
+    }
+    let rest = lines.collect::<Vec<_>>().join("\n").trim().to_owned();
+    if back.is_empty() || rest.is_empty() {
+        (back, said.to_owned())
+    } else {
+        (back, rest)
+    }
+}
+
+/// A proving agent's refusal: the offered steps it names on a line `Back to: a, b`.
+fn named_in_points(points: &str, offered: &[String]) -> Vec<String> {
+    let mut back = Vec::new();
+    for line in points.lines() {
+        let line = line.trim();
+        let Some(rest) = line
+            .get(..8)
+            .filter(|start| start.eq_ignore_ascii_case("back to:"))
+            .map(|_| &line[8..])
+        else {
+            continue;
+        };
+        for id in rest.split([',', ' ']).map(str::trim) {
+            if offered.iter().any(|offered| offered == id) && !back.iter().any(|named| named == id)
+            {
+                back.push(id.to_owned());
+            }
+        }
+    }
+    back
+}
+
+fn fill_need(need: &vpf::Need, values: &Values) -> vpf::Need {
     use vpf::Need;
     match need {
         Need::Files { path, at_least } => Need::Files {
-            path: fill(path, answers),
+            path: fill(path, values),
             at_least: *at_least,
         },
         Need::Folder { path } => Need::Folder {
-            path: fill(path, answers),
+            path: fill(path, values),
         },
         Need::Names { path, files } => Need::Names {
-            path: fill(path, answers),
-            files: fill(files, answers),
+            path: fill(path, values),
+            files: fill(files, values),
         },
         Need::Headings { path, headings } => Need::Headings {
-            path: fill(path, answers),
+            path: fill(path, values),
             headings: headings.clone(),
         },
         Need::Repository { path, branch } => Need::Repository {
-            path: fill(path, answers),
+            path: fill(path, values),
             branch: branch.clone(),
         },
     }
@@ -610,7 +1330,7 @@ fn verdict(said: &str) -> Option<String> {
 }
 
 /// What will prove a step's work, one line per proof, in order.
-fn proofs_in_words(step: &Step, answers: &HashMap<String, String>) -> String {
+fn proofs_in_words(step: &Step, values: &Values) -> String {
     let mut lines = String::new();
     let mut number = 0;
     let mut line = |text: String| {
@@ -620,32 +1340,38 @@ fn proofs_in_words(step: &Step, answers: &HashMap<String, String>) -> String {
     if step.by == By::Algorithm {
         line(format!(
             "The command `{}` must pass.",
-            fill(step.run.as_deref().unwrap_or_default(), answers)
+            fill(step.run.as_deref().unwrap_or_default(), values)
+        ));
+    }
+    if let Some(choices) = &step.choices {
+        line(format!(
+            "The answer must be exactly one of: {}.",
+            choices.join(", ")
         ));
     }
     for proof in step.proofs() {
         line(match proof.by {
             Prover::Algorithm => match &proof.run {
-                Some(run) => format!("The command `{}` must pass.", fill(run, answers)),
+                Some(run) => format!("The command `{}` must pass.", fill(run, values)),
                 None => format!(
                     "The folder must hold {}.",
                     proof
                         .needs()
                         .iter()
-                        .map(|need| describe(&fill_need(need, answers)))
+                        .map(|need| describe(&fill_need(need, values)))
                         .collect::<Vec<_>>()
                         .join("; ")
                 ),
             },
             Prover::Agent => format!(
                 "Another agent must find this true: “{}”",
-                fill(proof.check.as_deref().unwrap_or_default(), answers)
+                fill(proof.check.as_deref().unwrap_or_default(), values)
             ),
             Prover::Person => match &proof.ask {
                 Some(ask) if !ask.trim().is_empty() => {
-                    format!("The person must answer yes to: “{}”", fill(ask, answers))
+                    format!("A person must answer yes to: “{}”", fill(ask, values))
                 }
-                _ => "The person must approve your work.".to_owned(),
+                _ => "A person must approve your work.".to_owned(),
             },
         });
     }
@@ -655,15 +1381,15 @@ fn proofs_in_words(step: &Step, answers: &HashMap<String, String>) -> String {
 fn work_prompt(
     plan: &Plan,
     step: &Step,
-    answers: &HashMap<String, String>,
+    values: &Values,
     last: Option<&(String, String)>,
 ) -> String {
     let mut prompt = format!(
         "The wish: {}\n\nYour step, {}: {}\n\nWhat will prove your work, in this order:\n{}",
         plan.wish,
         step.id,
-        fill(&step.what, answers),
-        proofs_in_words(step, answers)
+        fill(&step.what, values),
+        proofs_in_words(step, values)
     );
     if let Some((answer, points)) = last {
         let _ = write!(
@@ -671,7 +1397,16 @@ fn work_prompt(
             "\nYour last answer was refused.\n\nYour last answer:\n{answer}\n\nThe points against it:\n{points}\n"
         );
     }
-    prompt.push_str("\nDo the work, then answer with what you did.\n");
+    match &step.choices {
+        Some(choices) => {
+            let _ = writeln!(
+                prompt,
+                "\nDo the work, then answer with exactly one of: {}. Write nothing else.",
+                choices.join(", ")
+            );
+        }
+        None => prompt.push_str("\nDo the work, then answer with what you did.\n"),
+    }
     prompt
 }
 
@@ -690,16 +1425,73 @@ fn fix_prompt(plan: &Plan, step: &Step, line: &str, points: &str) -> String {
 fn judge_prompt(
     plan: &Plan,
     step: &Step,
-    answers: &HashMap<String, String>,
+    values: &Values,
     answer: &str,
     check: &str,
+    offered: &[String],
 ) -> String {
-    format!(
+    let mut prompt = format!(
         "You prove another agent's work. Only read: do not change the folder.\n\nThe wish: {}\n\nThe step {}: {}\n\n\
          Its answer:\n{answer}\n\nFind whether this is true: “{check}”\n\n\
          Answer PASS or FAIL on the first line. After FAIL, give the points against the work.\n",
         plan.wish,
         step.id,
-        fill(&step.what, answers)
-    )
+        fill(&step.what, values)
+    );
+    if !offered.is_empty() {
+        let _ = writeln!(
+            prompt,
+            "When the fault is in the work of earlier steps, end with a line `Back to:` naming them, among: {}.",
+            offered.join(", ")
+        );
+    }
+    prompt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{items, named_first, named_in_points, transitive};
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|&id| id.to_owned()).collect()
+    }
+
+    #[test]
+    fn a_step_waits_for_what_its_waits_wait_for() {
+        let all = transitive(&[vec![], vec![0], vec![], vec![1, 2]]);
+        assert!(all[3].contains(&0) && all[3].contains(&1) && all[3].contains(&2));
+        assert!(all[2].is_empty());
+    }
+
+    #[test]
+    fn items_come_from_a_json_list_or_from_lines() {
+        assert_eq!(items("a\n\n  b \n"), ["a", "b"]);
+        assert_eq!(
+            items(r#"["a", 2, {"x":1}, null]"#),
+            ["a", "2", r#"{"x":1}"#, ""]
+        );
+        assert!(items("").is_empty());
+        assert!(items("[]").is_empty());
+    }
+
+    #[test]
+    fn refusals_name_the_steps_to_send_back() {
+        let offered = ids(&["intro", "numbers"]);
+        assert_eq!(
+            named_first("numbers\nintro\nnumbers\nThe totals are missing.", &offered),
+            (
+                ids(&["numbers", "intro"]),
+                "The totals are missing.".to_owned()
+            )
+        );
+        assert_eq!(
+            named_first("ending\nNo.", &offered),
+            (Vec::new(), "ending\nNo.".to_owned())
+        );
+        assert_eq!(
+            named_in_points("They disagree.\nback to: numbers, ending", &offered),
+            ids(&["numbers"])
+        );
+        assert!(named_in_points("The numbers are wrong.", &offered).is_empty());
+    }
 }

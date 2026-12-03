@@ -393,8 +393,9 @@ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "vpf"
-version = "0.1.0"
-source = "git+https://github.com/verifiableplanformat/rust-sdk?rev=c0f8a4c1414bd3ae40fb0041d83bd3547982847c#c0f8a4c1414bd3ae40fb0041d83bd3547982847c"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d3a7974943d191021cb950851d3bbdda07b30b1da8e90e52d4bae3a6922b1a6"
 dependencies = [
  "serde",
  "serde_json",
@@ -402,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "vpf-runner"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "jiff",

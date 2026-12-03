@@ -1,4 +1,5 @@
-//! What a runner keeps of a run: each step's answers, each proof with its result, and the person's decisions.
+//! What a runner keeps of a run: each step's answers, each proof with its result, the steps skipped, and the
+//! person's decisions.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -44,6 +45,33 @@ pub struct Attempt {
     /// The steps of the other plan, for a step by `plan`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<StepRecord>,
+    /// The earlier steps a refusal sent the work back to, when it named some.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub back: Vec<String>,
+}
+
+impl Attempt {
+    /// A try by `by`, with nothing done yet.
+    pub fn by(by: &'static str) -> Self {
+        Self {
+            by,
+            answer: None,
+            proofs: Vec::new(),
+            steps: Vec::new(),
+            back: Vec::new(),
+        }
+    }
+}
+
+/// One item of a step done for each item.
+#[derive(Clone, Debug, Serialize)]
+pub struct ItemRecord {
+    /// The item, as `{{item}}` names it.
+    pub item: String,
+    /// Its answer, once it passed.
+    pub answer: Option<String>,
+    /// Each try at its work.
+    pub attempts: Vec<Attempt>,
 }
 
 /// One step of the run.
@@ -53,8 +81,27 @@ pub struct StepRecord {
     pub id: String,
     /// Its answer, once it passed.
     pub answer: Option<String>,
-    /// Each try at its work.
+    /// Whether it was skipped: its path was not taken, or the person went on without it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
+    /// Each try at its work. Work sent back to it adds more.
     pub attempts: Vec<Attempt>,
+    /// Each item, for a step done for each item.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<ItemRecord>,
+}
+
+impl StepRecord {
+    /// A step not started yet.
+    pub fn new(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            answer: None,
+            skipped: false,
+            attempts: Vec::new(),
+            items: Vec::new(),
+        }
+    }
 }
 
 /// A question the person decided.
@@ -64,7 +111,7 @@ pub struct Decision {
     pub step: String,
     /// What they were asked.
     pub asked: String,
-    /// `yes`, `no`, or `none` when they did not answer.
+    /// What they answered: `yes`, `no`, the option they chose, or `none` when they did not answer.
     pub answer: String,
 }
 
@@ -87,7 +134,7 @@ pub struct Record {
     pub cost: f64,
     /// Whether some agent did not say what it cost.
     pub cost_unmeasured: bool,
-    /// The steps that started, in order.
+    /// Every step of the plan, in the order written.
     pub steps: Vec<StepRecord>,
     /// What the person decided.
     pub decisions: Vec<Decision>,

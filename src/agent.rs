@@ -47,8 +47,8 @@ pub struct AgentRequest<'a> {
     pub tools: Vec<&'static str>,
     /// The folder it works in.
     pub folder: &'a Path,
-    /// When the run's time is over.
-    pub deadline: Instant,
+    /// When the run's time is over, when it has a limit.
+    pub deadline: Option<Instant>,
 }
 
 /// What an agent answered.
