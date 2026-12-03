@@ -1586,7 +1586,10 @@ impl<'a> Runner<'a> {
             prompt: judge_prompt(plan, step, values, &witness, &check, offered),
             agent: judge,
             model: proof.model.clone(),
-            tools: vec!["read"],
+            tools: proof.tools.as_deref().map_or_else(
+                || vec!["read"],
+                |tools| tools.iter().copied().map(tool_name).collect(),
+            ),
             guard: Some(format!(
                 "the agent that proved the step {} changed the folder, but it may only read",
                 step.id
@@ -1653,7 +1656,7 @@ impl<'a> Runner<'a> {
             return Err(format!("the plan {name} has problems: {}", problems.join("; ")).into());
         };
         self.stack.push(name);
-        let asked = fill(&step.what, values);
+        let asked = fill(step.asked.as_deref().unwrap_or(&step.what), values);
         attempt.steps.clear();
         let ended = self.steps(&other, &asked, &mut attempt.steps, at);
         self.stack.pop();
