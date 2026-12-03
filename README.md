@@ -22,6 +22,8 @@ vpf-run monthly-sales-report.vpf.json --agent "my-agent" --asked "March"
 - Does a step with `for_each` once for each item of the answer it names, each proven and done again on its own, and
   answers with the JSON list of their answers. Asks the person before more than 200 items.
 - Gives a person's step, and a person's proof, to the people it names, filling references such as `{{item}}`.
+- Runs a plan's step as the plan it names, in the same folder, giving it the step's `asked` (its `do` when absent)
+  as `{{asked}}`; the step's answer is the answer of that plan's last step.
 - Asks the proofs of a step in order. The first that refuses sends the work back to who made it, with the points
   against it, and every proof is asked again from the first. A proof with `back_to` may send it back to earlier
   steps instead: the person picks them, an agent names them on a line `Back to:`, and a command writes their ids
@@ -88,12 +90,13 @@ the folder with the prompt on its input, and what it writes to its output is the
 | `VPF_FOLDER`    | The folder.                                                               |
 | `VPF_COST_FILE` | A file where the command may write what the answer cost, one number per line. |
 
-The command must give the agent only the tools `VPF_TOOLS` names. The runner also checks what it can: an agent whose
-tools leave out `write`, and every agent that proves, must not change the folder, and the run stops when one does
-(the folder's `.git` and `.vpf` are not counted). A proving agent is shown the work's answer, the proofs that passed before it and the files the
-work changed, and answers `PASS` or `FAIL` on its first line, and after `FAIL` the points against the work. A person
-who proves work is shown its answer with the question. When an agent does not write its cost, the run's cost is not measured, and
-the person is told when the plan has a cost limit.
+The command must give the agent only the tools `VPF_TOOLS` names. An agent that proves gets `read`, and `internet`
+too when its proof names it. The runner also checks what it can: an agent whose tools leave out `write`, and every
+agent that proves, must not change the folder, and the run stops when one does (the folder's `.git` and `.vpf` are
+not counted). A proving agent is shown the work's answer, the proofs that passed before it and the files the work
+changed, and answers `PASS` or `FAIL` on its first line, and after `FAIL` the points against the work. A person who
+proves work is shown its answer with the question. When an agent does not write its cost, the run's cost is not
+measured, and the person is told when the plan has a cost limit.
 
 ## The person
 
