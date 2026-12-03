@@ -58,7 +58,7 @@ the same way when no one answers.
 | ----------------------------------------------- | --------------------------------------------------------------- |
 | `vpf-run status`                                | Shows the runs that wait, what each waits for, under a key, for whom, and the steps whose time is near. |
 | `vpf-run answer <run> <key> <answer> --as <who>` | Gives a run the answer it waits for: a text; `yes`, or `no` and what is wrong (with `--back` to send it to earlier steps); or an option. A question for named people takes the answer of one of them. |
-| `vpf-run go [<run>]`                            | Goes on with a waiting run, or with all of them, from where each stands. With `--detach`, it waits again for what is still to come. |
+| `vpf-run go [<run>]`                            | Goes on with a waiting run, or with all of them, from where each stands, with the agent command the run started with unless another is given. With `--detach`, it waits again for what is still to come. |
 | `vpf-run change <run> <plan> --approved-by <who>` | Has a waiting run follow a new version of its plan, from where it stands. |
 
 A run is named by its id, or by the start of it. A plan run by a schedule can be gone on with `vpf-run go --detach`

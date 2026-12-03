@@ -513,7 +513,6 @@ fn go(folder: &Path, id: Option<&str>, detach: bool, at_once: usize, agent_line:
     }
     let stdin = io::stdin();
     let mut person = Terminal::new(BufReader::new(stdin.lock()), io::stdout());
-    let agent = CommandAgent::new(agent_line);
     let mut code = 0;
     for record in records {
         if !matches!(record.outcome, Outcome::Waiting(_)) {
@@ -521,6 +520,11 @@ fn go(folder: &Path, id: Option<&str>, detach: bool, at_once: usize, agent_line:
             code = 1;
             continue;
         }
+        let agent_line = if agent_line.trim().is_empty() {
+            remembered_agent(folder, &record.id)
+        } else {
+            agent_line.to_owned()
+        };
         if record
             .versions
             .last()
@@ -533,12 +537,14 @@ fn go(folder: &Path, id: Option<&str>, detach: bool, at_once: usize, agent_line:
             );
             return ExitCode::from(2);
         }
+        let agent = CommandAgent::new(agent_line.clone());
         person.tell(&format!("Going on with {}: {}", record.id, record.wish));
         let record = Runner::new(folder, &agent, &mut person)
             .plans_in(folder)
             .detach(detach)
             .at_once(at_once)
             .resume(&record);
+        remember_agent(folder, &record, &agent_line);
         code = match (code, ended(&mut person, &record)) {
             (1, _) | (_, 1) => 1,
             (_, WAITING) | (WAITING, _) => WAITING,
@@ -623,6 +629,32 @@ fn main() -> ExitCode {
     }
 }
 
+/// Where the agent command a run started with is kept while the run waits, so that `go` goes on with it.
+fn agent_file(folder: &Path, id: &str) -> PathBuf {
+    folder.join(".vpf").join("agents").join(id)
+}
+
+/// Keeps the agent command of a run that waits, and forgets it once the run has ended.
+fn remember_agent(folder: &Path, record: &Record, agent_line: &str) {
+    let file = agent_file(folder, &record.id);
+    if matches!(record.outcome, Outcome::Waiting(_)) && !agent_line.trim().is_empty() {
+        let kept = file
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| fs::write(&file, agent_line));
+        if let Err(error) = kept {
+            eprintln!("vpf-run: the agent command could not be kept for `go`: {error}");
+        }
+    } else {
+        let _ = fs::remove_file(file);
+    }
+}
+
+/// The agent command a waiting run started with, or nothing.
+fn remembered_agent(folder: &Path, id: &str) -> String {
+    fs::read_to_string(agent_file(folder, id)).unwrap_or_default()
+}
+
 /// Runs a plan file as its start says.
 fn start(cli: &Cli) -> ExitCode {
     let Some(file) = &cli.plan else {
@@ -653,7 +685,7 @@ fn start(cli: &Cli) -> ExitCode {
 
     let stdin = io::stdin();
     let mut person = Terminal::new(BufReader::new(stdin.lock()), io::stdout());
-    let agent = CommandAgent::new(agent_line);
+    let agent = CommandAgent::new(agent_line.clone());
     let start = plan.start();
 
     let passed = passed_dates(&plan, Timestamp::now());
@@ -689,6 +721,7 @@ fn start(cli: &Cli) -> ExitCode {
             .detach(cli.detach)
             .at_once(cli.at_once)
             .run(&plan, &asked);
+        remember_agent(&folder, &record, agent_line.as_str());
         ended(person, &record)
     };
     let poll = Duration::from_millis(cli.poll_ms.max(10));
