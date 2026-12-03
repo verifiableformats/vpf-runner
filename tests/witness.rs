@@ -135,3 +135,81 @@ fn the_agent_that_proves_work_gets_the_tools_its_proof_names() {
     assert_eq!(judges[0].tools, vec!["read", "internet"]);
     assert_eq!(judges[1].tools, vec!["read"]);
 }
+
+#[test]
+fn the_agent_that_proves_a_fix_sees_the_lines_it_changed() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let path = folder.path().to_owned();
+    fs::write(
+        path.join("invoice.py"),
+        "def total(price, count):\n    return price + count\n",
+    )
+    .expect("a file");
+    fs::write(path.join("photo.png"), [0_u8, 159, 146, 150]).expect("a file");
+    let plan = plan(
+        r#"{ "$schema": "vpf/1.1", "wish": "The build is green again",
+             "steps": [
+               { "id": "build", "do": "Build the project.", "by": "algorithm",
+                 "run": "grep -q 'price \\* count' invoice.py", "on_fail": "agent",
+                 "proof": { "by": "agent", "check": "The fix changes the code that was wrong." } }
+             ] }"#,
+    );
+    let (agent, requests) = agent(move |request, _| match request.role {
+        Role::Fix => {
+            fs::write(
+                path.join("invoice.py"),
+                "def total(price, count):\n    return price * count\n",
+            )
+            .expect("a file");
+            fs::write(path.join("photo.png"), [0_u8, 1, 2, 3]).expect("a file");
+            said("I fixed total.")
+        }
+        _ => said("PASS"),
+    });
+    let mut person = Scripted::default();
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
+
+    assert_eq!(record.outcome, Outcome::Done);
+    let requests = requests.borrow();
+    let judged = &requests
+        .iter()
+        .find(|request| request.role == Role::Judge)
+        .expect("a judge")
+        .prompt;
+    assert!(judged.contains("-    return price + count"), "{judged}");
+    assert!(judged.contains("+    return price * count"), "{judged}");
+    assert!(judged.contains("photo.png"), "{judged}");
+    assert!(!judged.contains("+\u{0}"), "{judged}");
+}
+
+#[test]
+fn the_agent_that_proves_work_judges_only_its_check() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let plan = plan(
+        r#"{ "$schema": "vpf/1.1", "wish": "A note",
+             "steps": [
+               { "id": "note", "do": "Say hello.", "by": "agent",
+                 "proof": [
+                   { "by": "algorithm", "run": "true" },
+                   { "by": "agent", "check": "It says hello." }
+                 ] }
+             ] }"#,
+    );
+    let (agent, requests) = agent(|request, _| match request.role {
+        Role::Work => said("Hello."),
+        _ => said("PASS"),
+    });
+    let mut person = Scripted::default();
+    Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
+
+    let requests = requests.borrow();
+    let judged = &requests[1].prompt;
+    assert!(
+        judged.contains("Judge only whether this is true"),
+        "{judged}"
+    );
+    assert!(
+        judged.contains("What already passed is settled"),
+        "{judged}"
+    );
+}
