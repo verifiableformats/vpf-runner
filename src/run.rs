@@ -1402,9 +1402,9 @@ impl<'a> Runner<'a> {
                 let ended = self.command(format!("{at}run"), &line)?;
                 attempt.proofs.push(ProofRecord {
                     by: "algorithm".to_owned(),
+                    points: (!ended.passed).then(|| ended.points(&line)),
                     asked: line,
                     passed: ended.passed,
-                    points: (!ended.passed).then(|| ended.said()),
                 });
                 if fixing.is_none() {
                     attempt.answer = Some(ended.out.trim().to_owned());
@@ -1496,7 +1496,7 @@ impl<'a> Runner<'a> {
                     if ended.passed {
                         return Ok((result(line, None), Vec::new()));
                     }
-                    let (back, points) = named_first(&ended.said(), offered);
+                    let (back, points) = named_first(&ended.points(&line), offered);
                     Ok((result(line, Some(points)), back))
                 } else {
                     let (asked, points) = self.needs(key.clone(), proof, values);

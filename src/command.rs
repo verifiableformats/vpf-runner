@@ -17,6 +17,9 @@ pub struct Ended {
     pub out: String,
     /// What it wrote to its error output.
     pub err: String,
+    /// The code it ended with, when it ended by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<i32>,
 }
 
 impl Ended {
@@ -27,6 +30,21 @@ impl Ended {
             (_, true) => out.to_owned(),
             (true, false) => err.to_owned(),
             (false, false) => format!("{out}\n{err}"),
+        }
+    }
+
+    /// The points against a command that did not pass: what it wrote or, when it wrote nothing, the command
+    /// and how it ended.
+    pub fn points(&self, line: &str) -> String {
+        let said = self.said();
+        if !said.is_empty() {
+            return said;
+        }
+        match self.code {
+            Some(code) => {
+                format!("The command `{line}` ended with the code {code} and wrote nothing.")
+            }
+            None => format!("The command `{line}` was stopped and wrote nothing."),
         }
     }
 }
@@ -95,6 +113,7 @@ pub fn run(
                 passed: false,
                 out: String::new(),
                 err: format!("the command could not start: {error}"),
+                code: None,
             });
         }
     };
@@ -118,6 +137,7 @@ pub fn run(
                     passed: status.success(),
                     out: text(out),
                     err: text(err),
+                    code: status.code(),
                 });
             }
             Ok(None) if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
@@ -131,6 +151,7 @@ pub fn run(
                     passed: false,
                     out: String::new(),
                     err: format!("the command could not be followed: {error}"),
+                    code: None,
                 });
             }
         }
