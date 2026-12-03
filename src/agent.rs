@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::command;
 
@@ -52,7 +52,7 @@ pub struct AgentRequest<'a> {
 }
 
 /// What an agent answered.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentAnswer {
     /// Its answer, in words.
     pub text: String,

@@ -6,7 +6,10 @@ use std::process::{Child, Command, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 /// How a command ended.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Ended {
     /// Whether it ended with the code 0.
     pub passed: bool,

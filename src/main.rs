@@ -7,35 +7,112 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
-use clap::Parser;
+use clap::{Args, Parser, Subcommand};
+use jiff::tz::TimeZone;
 use jiff::{Timestamp, Zoned};
 use vpf::{By, Plan, Prover, Start};
 use vpf_runner::start::{Snapshot, next_schedule};
 use vpf_runner::{
-    CommandAgent, Moment, Outcome, Person, Runner, Terminal, names_asked as names_asked_in,
+    CommandAgent, Moment, Outcome, Person, Record, Reply, Runner, Terminal, Wait,
+    names_asked as names_asked_in,
 };
 
 /// Run a plan in the Verifiable Plan Format (VPF), step by step, proving each step.
 #[derive(Parser)]
-#[command(name = "vpf-run", version, about)]
+#[command(
+    name = "vpf-run",
+    version,
+    about,
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true
+)]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// The plan file.
-    plan: PathBuf,
-    /// The folder the plan works in. The current folder when absent.
-    #[arg(long)]
-    folder: Option<PathBuf>,
-    /// The command that answers as an agent: it reads the prompt on its input and writes its answer.
-    #[arg(long, env = "VPF_AGENT_COMMAND")]
-    agent: Option<String>,
+    #[arg(required = true)]
+    plan: Option<PathBuf>,
+    #[command(flatten)]
+    folder: FolderArg,
+    #[command(flatten)]
+    agent: AgentArg,
     /// What the run starts with, the text `{{asked}}` names. Asked of the person when the plan names it.
     #[arg(long)]
     asked: Option<String>,
     /// For a plan that starts on a schedule, every so many minutes or on files: stop after this many runs.
     #[arg(long)]
     runs: Option<u32>,
+    /// Ask no one here and wait for no time: the run keeps what it waits for and ends, to go on later.
+    #[arg(long)]
+    detach: bool,
     /// How often to look for changed files, in milliseconds.
     #[arg(long, default_value_t = 2000, hide = true)]
     poll_ms: u64,
+}
+
+#[derive(Args)]
+struct FolderArg {
+    /// The folder the plan works in, where its runs are kept. The current folder when absent.
+    #[arg(long)]
+    folder: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct AgentArg {
+    /// The command that answers as an agent: it reads the prompt on its input and writes its answer.
+    #[arg(long, env = "VPF_AGENT_COMMAND")]
+    agent: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Show the runs that wait, what each waits for, and the steps whose time is near.
+    Status {
+        #[command(flatten)]
+        folder: FolderArg,
+    },
+    /// Give a waiting run an answer it waits for.
+    Answer {
+        /// The run: its id, or the start of it.
+        run: String,
+        /// What the run waits for, as `vpf-run status` shows it.
+        key: String,
+        /// The answer: a text; yes, or no and what is wrong; or an option's number or words.
+        #[arg(required = true, num_args = 1..)]
+        reply: Vec<String>,
+        /// Who answers, when the question is for named people.
+        #[arg(long = "as")]
+        by: Option<String>,
+        /// After no: the earlier steps the work goes back to, joined by commas.
+        #[arg(long)]
+        back: Option<String>,
+        #[command(flatten)]
+        folder: FolderArg,
+    },
+    /// Go on with the runs that wait: the one named, or all of them.
+    Go {
+        /// The run: its id, or the start of it.
+        run: Option<String>,
+        /// Ask no one here and wait for no time.
+        #[arg(long)]
+        detach: bool,
+        #[command(flatten)]
+        folder: FolderArg,
+        #[command(flatten)]
+        agent: AgentArg,
+    },
+    /// Have a waiting run follow a new version of its plan, from where it stands.
+    Change {
+        /// The run: its id, or the start of it.
+        run: String,
+        /// The new version of the plan.
+        plan: PathBuf,
+        /// Who approves the new version: the person who asked for the run.
+        #[arg(long)]
+        approved_by: String,
+        #[command(flatten)]
+        folder: FolderArg,
+    },
 }
 
 fn needs_agent(plan: &Plan) -> bool {
@@ -141,16 +218,16 @@ fn load(file: &Path) -> Result<Plan, ExitCode> {
     Err(ExitCode::from(1))
 }
 
-/// Starts runs as the plan's start says. Whether the last run was done.
+/// Starts runs as the plan's start says. How the last run ended, as an exit code.
 fn serve(
     start: Start,
     most: u32,
     poll: Duration,
     folder: &Path,
     person: &mut dyn Person,
-    run_once: &mut dyn FnMut(&mut dyn Person) -> bool,
-) -> bool {
-    let mut done = true;
+    run_once: &mut dyn FnMut(&mut dyn Person) -> u8,
+) -> u8 {
+    let mut done = 0;
     match start {
         Start::Asked | Start::Request => done = run_once(person),
         Start::Schedule { days, dates, time } => {
@@ -182,33 +259,388 @@ fn serve(
     done
 }
 
-fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let plan = match load(&cli.plan) {
+/// The exit code of a run that waits.
+const WAITING: u8 = 3;
+
+/// Tells how a run ended, and what it waits for. Its exit code.
+fn ended(person: &mut dyn Person, record: &Record) -> u8 {
+    match &record.outcome {
+        Outcome::Done => {
+            person.tell("Done: every step passed its proofs.");
+            0
+        }
+        Outcome::Stopped(reason) => {
+            person.tell(&format!("Stopped: {reason}."));
+            1
+        }
+        Outcome::Waiting(_) => {
+            person.tell(&format!("The run {} waits, holding nothing:", record.id));
+            person.tell(&waiting(record));
+            WAITING
+        }
+    }
+}
+
+/// When a time is, in words: today, or its date.
+fn when(at: Timestamp) -> String {
+    let zone = TimeZone::system();
+    let at = at.to_zoned(zone.clone());
+    if at.date() == Zoned::now().with_time_zone(zone).date() {
+        at.strftime("today at %H:%M").to_string()
+    } else {
+        at.strftime("on %Y-%m-%d at %H:%M (%:z)").to_string()
+    }
+}
+
+/// What a waiting run waits for, one line each, and how to answer.
+fn waiting(record: &Record) -> String {
+    let Outcome::Waiting(list) = &record.outcome else {
+        return String::new();
+    };
+    let mut lines = Vec::new();
+    let mut answers = false;
+    for waiting in list {
+        let what = match &waiting.wait {
+            Wait::Answer(ask) if ask.choices.is_empty() => ask.addressed(),
+            Wait::Answer(ask) => {
+                format!("{} (one of: {})", ask.addressed(), ask.choices.join(", "))
+            }
+            Wait::Approval(ask) if ask.back_to.is_empty() => {
+                format!("{} (yes, or no and what is wrong)", ask.addressed())
+            }
+            Wait::Approval(ask) => format!(
+                "{} (yes, or no and what is wrong; --back to send it back to some of: {})",
+                ask.addressed(),
+                ask.back_to.join(", ")
+            ),
+            Wait::Decision(question) => format!("{question} (yes or no)"),
+            Wait::Choice { question, options } => {
+                let numbered: Vec<String> = options
+                    .iter()
+                    .enumerate()
+                    .map(|(number, option)| format!("{}. {option}", number + 1))
+                    .collect();
+                format!("{question} ({})", numbered.join("; "))
+            }
+            Wait::Time(at) => format!("The step {} may start {}.", waiting.step, when(*at)),
+        };
+        answers |= !matches!(waiting.wait, Wait::Time(_));
+        lines.push(format!(
+            "  [{}] {}",
+            waiting.key,
+            what.trim_end().replace('\n', "\n    ")
+        ));
+    }
+    if answers {
+        lines.push(format!(
+            "Answer with: vpf-run answer {} <key> <answer> [--as <who>]",
+            record.id
+        ));
+    }
+    lines.push(format!("Then go on with: vpf-run go {}", record.id));
+    lines.join("\n")
+}
+
+fn folder_of(arg: &FolderArg) -> Result<PathBuf, ExitCode> {
+    arg.folder
+        .clone()
+        .map_or_else(std::env::current_dir, Ok)
+        .map_err(|error| {
+            eprintln!("vpf-run: cannot find the folder: {error}");
+            ExitCode::from(2)
+        })
+}
+
+/// Every run kept in the folder that can be read, by id.
+fn kept_runs(folder: &Path) -> Vec<Record> {
+    let Ok(read) = fs::read_dir(folder.join(".vpf").join("runs")) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = read
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .filter_map(|file| Record::load(file).ok())
+        .collect()
+}
+
+/// The one kept run whose id starts with `id`.
+fn find_run(folder: &Path, id: &str) -> Result<Record, ExitCode> {
+    let mut found: Vec<Record> = kept_runs(folder)
+        .into_iter()
+        .filter(|record| record.id.starts_with(id))
+        .collect();
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => {
+            println!("No run here starts with {id}.");
+            Err(ExitCode::from(1))
+        }
+        count => {
+            println!("{count} runs start with {id}: say more of its id.");
+            Err(ExitCode::from(1))
+        }
+    }
+}
+
+fn keep(record: &Record, folder: &Path) -> Result<(), ExitCode> {
+    record.keep(folder).map(|_| ()).map_err(|error| {
+        eprintln!("vpf-run: cannot keep the run {}: {error}", record.id);
+        ExitCode::from(2)
+    })
+}
+
+fn status(folder: &Path) -> ExitCode {
+    let waiting: Vec<Record> = kept_runs(folder)
+        .into_iter()
+        .filter(|record| matches!(record.outcome, Outcome::Waiting(_)))
+        .collect();
+    if waiting.is_empty() {
+        println!("No run waits.");
+    }
+    for record in &waiting {
+        println!(
+            "{} · {}: {}",
+            record.id,
+            record.plan.as_deref().unwrap_or("plan"),
+            record.wish
+        );
+        println!("{}", self::waiting(record));
+    }
+    ExitCode::SUCCESS
+}
+
+/// The reply the words give to what is waited for.
+fn reply_of(wait: &Wait, words: &[String], back: Option<&str>) -> Result<Reply, String> {
+    let text = words.join(" ");
+    let first = words
+        .first()
+        .map(|word| word.to_lowercase())
+        .unwrap_or_default();
+    match wait {
+        Wait::Answer(_) => Ok(Reply::Text(text)),
+        Wait::Approval(_) | Wait::Decision(_) => match first.as_str() {
+            "y" | "yes" => Ok(Reply::Yes),
+            "n" | "no" => Ok(Reply::No {
+                points: words[1..].join(" "),
+                back: back
+                    .unwrap_or_default()
+                    .split([',', ' '])
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            }),
+            _ => Err("Answer yes, or no and what is wrong.".to_owned()),
+        },
+        Wait::Choice { options, .. } => text
+            .parse::<usize>()
+            .ok()
+            .and_then(|number| number.checked_sub(1))
+            .filter(|chosen| *chosen < options.len())
+            .or_else(|| options.iter().position(|option| *option == text))
+            .map(Reply::Option)
+            .ok_or_else(|| format!("Answer a number from 1 to {}.", options.len())),
+        Wait::Time(_) => Err("This waits for a time, not for an answer.".to_owned()),
+    }
+}
+
+fn answer(
+    folder: &Path,
+    id: &str,
+    key: &str,
+    words: &[String],
+    by: Option<&str>,
+    back: Option<&str>,
+) -> ExitCode {
+    let mut record = match find_run(folder, id) {
+        Ok(record) => record,
+        Err(code) => return code,
+    };
+    let Outcome::Waiting(list) = &record.outcome else {
+        println!("The run {} waits for nothing.", record.id);
+        return ExitCode::from(1);
+    };
+    let Some(waiting) = list.iter().find(|waiting| waiting.key == key) else {
+        println!("The run {} does not wait for {key}.", record.id);
+        return ExitCode::from(1);
+    };
+    let reply = match reply_of(&waiting.wait, words, back) {
+        Ok(reply) => reply,
+        Err(error) => {
+            println!("{error}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(error) = record.reply(key, reply, by) {
+        println!("Not kept: {error}.");
+        return ExitCode::from(1);
+    }
+    if let Err(code) = keep(&record, folder) {
+        return code;
+    }
+    println!("Kept. Go on with: vpf-run go {}", record.id);
+    ExitCode::SUCCESS
+}
+
+fn go(folder: &Path, id: Option<&str>, detach: bool, agent_line: &str) -> ExitCode {
+    let records = match id {
+        Some(id) => match find_run(folder, id) {
+            Ok(record) => vec![record],
+            Err(code) => return code,
+        },
+        None => kept_runs(folder)
+            .into_iter()
+            .filter(|record| matches!(record.outcome, Outcome::Waiting(_)))
+            .collect(),
+    };
+    if records.is_empty() {
+        println!("No run waits.");
+        return ExitCode::SUCCESS;
+    }
+    let stdin = io::stdin();
+    let mut person = Terminal::new(BufReader::new(stdin.lock()), io::stdout());
+    let mut agent = CommandAgent::new(agent_line);
+    let mut code = 0;
+    for record in records {
+        if !matches!(record.outcome, Outcome::Waiting(_)) {
+            println!("The run {} does not wait.", record.id);
+            code = 1;
+            continue;
+        }
+        if record
+            .versions
+            .last()
+            .is_some_and(|version| needs_agent(&version.plan))
+            && agent_line.trim().is_empty()
+        {
+            eprintln!(
+                "vpf-run: the run {} needs an agent. Give the command that answers as one with --agent, or set VPF_AGENT_COMMAND.",
+                record.id
+            );
+            return ExitCode::from(2);
+        }
+        person.tell(&format!("Going on with {}: {}", record.id, record.wish));
+        let record = Runner::new(folder, &mut agent, &mut person)
+            .plans_in(folder)
+            .detach(detach)
+            .resume(&record);
+        code = match (code, ended(&mut person, &record)) {
+            (1, _) | (_, 1) => 1,
+            (_, WAITING) | (WAITING, _) => WAITING,
+            _ => 0,
+        };
+    }
+    ExitCode::from(code)
+}
+
+fn change(folder: &Path, id: &str, file: &Path, approved_by: &str) -> ExitCode {
+    let mut record = match find_run(folder, id) {
+        Ok(record) => record,
+        Err(code) => return code,
+    };
+    let plan = match load(file) {
         Ok(plan) => plan,
         Err(code) => return code,
     };
-    let agent_line = cli.agent.clone().unwrap_or_default();
+    if let Err(error) = record.change(&plan, approved_by, Timestamp::now()) {
+        println!("Not taken: {error}.");
+        return ExitCode::from(1);
+    }
+    if let Err(code) = keep(&record, folder) {
+        return code;
+    }
+    let from = record
+        .versions
+        .last()
+        .and_then(|version| version.from.clone())
+        .map_or_else(String::new, |from| format!(" from the step {from}"));
+    println!(
+        "The run {} follows the new version{from}. Go on with: vpf-run go {}",
+        record.id, record.id
+    );
+    ExitCode::SUCCESS
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match &cli.command {
+        Some(Command::Status { folder }) => match folder_of(folder) {
+            Ok(folder) => status(&folder),
+            Err(code) => code,
+        },
+        Some(Command::Answer {
+            run,
+            key,
+            reply,
+            by,
+            back,
+            folder,
+        }) => match folder_of(folder) {
+            Ok(folder) => answer(&folder, run, key, reply, by.as_deref(), back.as_deref()),
+            Err(code) => code,
+        },
+        Some(Command::Go {
+            run,
+            detach,
+            folder,
+            agent,
+        }) => match folder_of(folder) {
+            Ok(folder) => go(
+                &folder,
+                run.as_deref(),
+                *detach,
+                agent.agent.as_deref().unwrap_or_default(),
+            ),
+            Err(code) => code,
+        },
+        Some(Command::Change {
+            run,
+            plan,
+            approved_by,
+            folder,
+        }) => match folder_of(folder) {
+            Ok(folder) => change(&folder, run, plan, approved_by),
+            Err(code) => code,
+        },
+        None => start(&cli),
+    }
+}
+
+/// Runs a plan file as its start says.
+fn start(cli: &Cli) -> ExitCode {
+    let Some(file) = &cli.plan else {
+        eprintln!("vpf-run: name the plan to run.");
+        return ExitCode::from(2);
+    };
+    let plan = match load(file) {
+        Ok(plan) => plan,
+        Err(code) => return code,
+    };
+    let agent_line = cli.agent.agent.clone().unwrap_or_default();
     if needs_agent(&plan) && agent_line.trim().is_empty() {
         eprintln!(
             "vpf-run: this plan needs an agent. Give the command that answers as one with --agent, or set VPF_AGENT_COMMAND."
         );
         return ExitCode::from(2);
     }
-    let folder = match cli.folder.clone().map_or_else(std::env::current_dir, Ok) {
+    let folder = match folder_of(&cli.folder) {
         Ok(folder) => folder,
-        Err(error) => {
-            eprintln!("vpf-run: cannot find the folder: {error}");
-            return ExitCode::from(2);
-        }
+        Err(code) => return code,
     };
-    let plans = cli
-        .plan
+    let plans = file
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let plans = std::path::absolute(&plans).unwrap_or(plans);
-    let name = name_of(&cli.plan);
+    let name = name_of(file);
 
     let stdin = io::stdin();
     let mut person = Terminal::new(BufReader::new(stdin.lock()), io::stdout());
@@ -237,30 +669,26 @@ fn main() -> ExitCode {
     let asked = asked.unwrap_or_default();
 
     let mut run_once = |person: &mut dyn Person| {
-        person.tell(&format!("Running {}: {}", name, plan.wish));
-        let record = {
-            let mut runner = Runner::new(&folder, &mut agent, person);
-            runner.plans_in(&plans).keep_records(&name);
-            runner.run(&plan, &asked)
-        };
-        match &record.outcome {
-            Outcome::Done => person.tell("Done: every step passed its proofs."),
-            Outcome::Stopped(reason) => person.tell(&format!("Stopped: {reason}.")),
-        }
-        record.outcome == Outcome::Done
+        let wish = vpf_runner::fill(
+            &plan.wish,
+            &std::collections::HashMap::from([("asked".to_owned(), asked.clone())]),
+        );
+        person.tell(&format!("Running {name}: {wish}"));
+        let record = Runner::new(&folder, &mut agent, person)
+            .plans_in(&plans)
+            .keep_records(&name)
+            .detach(cli.detach)
+            .run(&plan, &asked);
+        ended(person, &record)
     };
     let poll = Duration::from_millis(cli.poll_ms.max(10));
     let most = cli.runs.unwrap_or(u32::MAX);
-    if serve(
+    ExitCode::from(serve(
         start.clone(),
         most,
         poll,
         &folder,
         &mut person,
         &mut run_once,
-    ) {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
-    }
+    ))
 }

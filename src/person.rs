@@ -2,17 +2,33 @@
 
 use std::io::{BufRead, Write};
 
+use serde::{Deserialize, Serialize};
+
 /// What a person is asked.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ask {
     /// The question, in words.
     pub question: String,
     /// The named people it is for, any of whom may answer. Empty when it is for the person who asked for the run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub people: Vec<String>,
     /// The answers they may give, when the step has choices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<String>,
     /// The earlier steps a refusal may send the work back to, when the proof says.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub back_to: Vec<String>,
+}
+
+impl Ask {
+    /// The question, with the people it is for when it is not for the person who asked for the run.
+    pub fn addressed(&self) -> String {
+        if self.people.is_empty() {
+            self.question.clone()
+        } else {
+            format!("For {}: {}", self.people.join(" or "), self.question)
+        }
+    }
 }
 
 /// What the person said of the work.
@@ -100,15 +116,6 @@ impl<R: BufRead, W: Write> Terminal<R, W> {
     }
 }
 
-/// The question, with the people it is for when it is not for the person who asked.
-fn addressed(ask: &Ask) -> String {
-    if ask.people.is_empty() {
-        ask.question.clone()
-    } else {
-        format!("For {}: {}", ask.people.join(" or "), ask.question)
-    }
-}
-
 impl<R: BufRead, W: Write> Person for Terminal<R, W> {
     fn tell(&mut self, text: &str) {
         let _ = writeln!(self.output, "{text}");
@@ -116,10 +123,10 @@ impl<R: BufRead, W: Write> Person for Terminal<R, W> {
 
     fn answer(&mut self, ask: &Ask) -> Option<String> {
         if ask.choices.is_empty() {
-            return self.line(&format!("{}\n> ", addressed(ask)));
+            return self.line(&format!("{}\n> ", ask.addressed()));
         }
         let choices = ask.choices.join(", ");
-        let mut prompt = format!("{}\nAnswer one of: {choices}\n> ", addressed(ask));
+        let mut prompt = format!("{}\nAnswer one of: {choices}\n> ", ask.addressed());
         loop {
             let reply = self.line(&prompt)?;
             if ask.choices.contains(&reply) {
@@ -130,7 +137,7 @@ impl<R: BufRead, W: Write> Person for Terminal<R, W> {
     }
 
     fn approve(&mut self, ask: &Ask) -> Option<Verdict> {
-        if self.yes_or_no(&addressed(ask))? {
+        if self.yes_or_no(&ask.addressed())? {
             return Some(Verdict::Yes);
         }
         let points = self.line("What is wrong with it?\n> ").unwrap_or_default();

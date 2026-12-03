@@ -34,10 +34,31 @@ vpf-run monthly-sales-report.vpf.json --agent "my-agent" --asked "March"
 - Stops a run at `limits.deadline` or `limits.cost`, and does not start a run once the month's runs of the plan reach
   `limits.month`. It tells the person when four fifths of the month are spent.
 - Keeps a record of each run in `.vpf/runs/` in the folder: every step, its answers, each proof asked with its result
-  and points, where refused work was sent, the items of a step, the steps skipped, and what the person decided.
+  and points, where refused work was sent, the items of a step, the steps skipped, what the person decided and who,
+  and each version of the plan the run followed, with who approved it and from which step on.
+- Holds nothing while a run waits for a person or a time: it keeps the state of the run and ends, and goes on later
+  from where it stands, asking no agent, command or person again for what it was given before. While one step waits,
+  the steps that do not wait for it go on.
+- Takes answers from the people a step names, from elsewhere, and new versions of a plan during a run, approved by the
+  person who asked: the steps that ended stay as they were, and a step that started keeps its `id`, `by` and `do`.
 
-This version does one step at a time and keeps its process while a step waits. Keeping the run's state to go on
-later, people answering from elsewhere, and new versions of a plan during a run are next.
+This version does one step at a time: steps that do not wait for each other still go one after the other.
+
+## Waiting and going on
+
+`vpf-run --detach plan.vpf.json` asks no one at the terminal and waits for no time: whatever the run would ask, and
+any `not_before` still to come, leaves the run waiting, and `vpf-run` ends with the code 3. A run at the terminal waits
+the same way when no one answers.
+
+| Command                                         | What it does                                                    |
+| ----------------------------------------------- | --------------------------------------------------------------- |
+| `vpf-run status`                                | Shows the runs that wait, what each waits for, under a key, for whom, and the steps whose time is near. |
+| `vpf-run answer <run> <key> <answer> --as <who>` | Gives a run the answer it waits for: a text; `yes`, or `no` and what is wrong (with `--back` to send it to earlier steps); or an option. A question for named people takes the answer of one of them. |
+| `vpf-run go [<run>]`                            | Goes on with a waiting run, or with all of them, from where each stands. With `--detach`, it waits again for what is still to come. |
+| `vpf-run change <run> <plan> --approved-by <who>` | Has a waiting run follow a new version of its plan, from where it stands. |
+
+A run is named by its id, or by the start of it. A plan run by a schedule can be gone on with `vpf-run go --detach`
+from the computer's own scheduler, so no process is held between steps.
 
 ## Starts
 
@@ -75,11 +96,14 @@ the person is told when the plan has a cost limit.
 
 The person is whoever runs `vpf-run`: they answer a person's step, approve work (`yes`, or `no`, what is wrong and
 which step it goes back to), and decide when work keeps being refused or a deadline passes. A step for named people
-is shown with their names, and the answer typed is theirs. Without an answer, the run stops.
+is shown with their names, and the answer typed is theirs; they can also answer from elsewhere with `vpf-run answer`.
+Without an answer, the run waits for one.
 
 ## Library
 
-The crate `vpf-runner` holds the same runner as a library: `Runner` runs a plan with any `Agent` and any `Person`.
+The crate `vpf-runner` holds the same runner as a library: `Runner` runs a plan with any `Agent` and any `Person`. A
+run that waits ends as `Outcome::Waiting`; `Record::reply` gives it answers, `Record::change` a new version of its plan,
+and `Runner::resume` goes on with it.
 
 ## Development
 
