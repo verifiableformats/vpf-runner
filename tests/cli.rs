@@ -315,3 +315,49 @@ fn a_run_that_waits_for_a_time_shows_when_and_takes_a_new_version() {
     assert_eq!(record["versions"][1]["approved_by"], "caio");
     assert_eq!(record["versions"][1]["from"], "train");
 }
+
+#[test]
+fn a_waiting_run_goes_on_with_the_agent_it_started_with() {
+    let folder = tempfile::tempdir().expect("a folder");
+    fs::write(
+        folder.path().join("note.vpf.json"),
+        r#"{ "$schema": "vpf/1.1", "wish": "A note",
+             "steps": [
+               { "id": "topic", "do": "Say what the note is about.", "by": "person", "person": "ana" },
+               { "id": "note", "do": "Write a note about {{topic}} in note.md.", "by": "agent",
+                 "proof": { "by": "algorithm", "needs": [{ "need": "files", "path": "note.md" }] } }
+             ] }"#,
+    )
+    .expect("a plan");
+    let agent = r##"cat > /dev/null; echo "# Note" > note.md; echo "I wrote note.md""##;
+    let started = run(
+        folder.path(),
+        &["--detach", "note.vpf.json", "--agent", agent],
+        "",
+    );
+    assert_eq!(started.status.code(), Some(3), "{}", text(&started.stderr));
+    let record = kept(folder.path());
+    let id = record["id"].as_str().expect("an id").to_owned();
+    let key = record["waiting"][0]["key"]
+        .as_str()
+        .expect("a key")
+        .to_owned();
+    let answered = run(
+        folder.path(),
+        &["answer", &id, &key, "the garden", "--as", "ana"],
+        "",
+    );
+    assert!(answered.status.success(), "{}", text(&answered.stdout));
+
+    let went = Command::new(env!("CARGO_BIN_EXE_vpf-run"))
+        .args(["go", &id])
+        .current_dir(folder.path())
+        .env_remove("VPF_AGENT_COMMAND")
+        .stdin(Stdio::null())
+        .output()
+        .expect("vpf-run ends");
+    let out = text(&went.stdout);
+    assert!(went.status.success(), "{out}\n{}", text(&went.stderr));
+    assert!(out.contains("Done"), "{out}");
+    assert!(folder.path().join("note.md").exists());
+}
