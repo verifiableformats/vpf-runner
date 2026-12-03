@@ -5,6 +5,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Whether a path stays inside the folder: not blank, not from the root, no drive and no `..` part.
 pub fn inside(path: &str) -> bool {
@@ -115,6 +116,49 @@ pub fn digest(folder: &Path) -> u64 {
     hasher.finish()
 }
 
+/// What each file of the folder is now, by its path in the folder: its size and when it last changed, leaving out the
+/// runner's own `.vpf` and `.git` folders. Cheap enough to take before each piece of work.
+pub fn snapshot(folder: &Path) -> Snapshot {
+    fn walk(path: &Path, base: &Path, files: &mut Snapshot) {
+        for entry in entries(path) {
+            let entry_name = name(&entry);
+            if entry_name == ".git" || (path == base && entry_name == ".vpf") {
+                continue;
+            }
+            if entry.is_dir() {
+                walk(&entry, base, files);
+            } else if let Ok(meta) = fs::metadata(&entry) {
+                let relative = entry.strip_prefix(base).unwrap_or(&entry);
+                let path = relative.to_string_lossy().replace('\\', "/");
+                files.insert(path, (meta.len(), meta.modified().ok()));
+            }
+        }
+    }
+    let mut files = Snapshot::new();
+    walk(folder, folder, &mut files);
+    files
+}
+
+/// Each file of a folder, by its path, with its size and when it last changed.
+pub type Snapshot = BTreeMap<String, (u64, Option<SystemTime>)>;
+
+/// The paths of the files added, changed or removed since `before`, in order.
+pub fn changed(before: &Snapshot, now: &Snapshot) -> Vec<String> {
+    let mut paths: Vec<String> = now
+        .iter()
+        .filter(|(path, file)| before.get(*path) != Some(*file))
+        .map(|(path, _)| path.clone())
+        .chain(
+            before
+                .keys()
+                .filter(|path| !now.contains_key(*path))
+                .cloned(),
+        )
+        .collect();
+    paths.sort();
+    paths
+}
+
 /// What the files that match some patterns hold, by path.
 pub fn contents(folder: &Path, patterns: &[String]) -> BTreeMap<PathBuf, u64> {
     patterns
@@ -130,7 +174,7 @@ pub fn contents(folder: &Path, patterns: &[String]) -> BTreeMap<PathBuf, u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{inside, matches};
+    use super::{changed, inside, matches, snapshot};
 
     #[test]
     fn a_star_stands_for_any_text() {
@@ -150,5 +194,19 @@ mod tests {
         for path in ["", " ", "/a", "\\a", "C:/a", "c:a", "a/../b", "..\\a"] {
             assert!(!inside(path), "{path}");
         }
+    }
+
+    #[test]
+    fn the_files_changed_are_told_apart_from_the_rest() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let path = folder.path();
+        std::fs::write(path.join("kept.txt"), "kept").expect("a file");
+        std::fs::write(path.join("gone.txt"), "gone").expect("a file");
+        std::fs::create_dir_all(path.join(".vpf")).expect("a folder");
+        let before = snapshot(path);
+        std::fs::write(path.join("new.txt"), "new").expect("a file");
+        std::fs::remove_file(path.join("gone.txt")).expect("removed");
+        std::fs::write(path.join(".vpf/run.json"), "{}").expect("a file");
+        assert_eq!(changed(&before, &snapshot(path)), ["gone.txt", "new.txt"]);
     }
 }

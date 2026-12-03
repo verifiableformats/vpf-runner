@@ -180,6 +180,8 @@ pub struct Runner<'a> {
     failures: HashMap<String, String>,
     /// The soonest time a step waits for, and the step.
     soonest: Option<(Timestamp, String)>,
+    /// The folder as it was when each attempt began its work, by the attempt's key, to tell its proofs what changed.
+    before: HashMap<String, folder::Snapshot>,
 }
 
 impl<'a> Runner<'a> {
@@ -211,6 +213,7 @@ impl<'a> Runner<'a> {
             asked: HashSet::new(),
             failures: HashMap::new(),
             soonest: None,
+            before: HashMap::new(),
         }
     }
 
@@ -990,6 +993,10 @@ impl<'a> Runner<'a> {
                 }
                 _ => None,
             };
+            if step.by != By::Plan && !self.before.contains_key(&at) && !self.journal.begun(&at) {
+                self.before
+                    .insert(at.clone(), folder::snapshot(&self.folder));
+            }
             let work = self.work(
                 plan,
                 step,
@@ -1028,6 +1035,7 @@ impl<'a> Runner<'a> {
                     return Err(reason);
                 }
             };
+            self.before.remove(&at);
             let back = attempt.back.clone();
             attempts.push(attempt);
             let Some(points) = points else {
@@ -1100,6 +1108,11 @@ impl<'a> Runner<'a> {
         }
         let mut own = values.clone();
         own.insert(step.id.clone(), answer.to_owned());
+        let mut passed: Vec<String> = attempt
+            .proofs
+            .iter()
+            .map(|proof| format!("The command `{}` ended with 0.", proof.asked))
+            .collect();
         for (count, proof) in step.proofs().iter().enumerate() {
             let offered: Vec<String> = proof
                 .back_to
@@ -1119,9 +1132,14 @@ impl<'a> Runner<'a> {
                 worker,
                 offered: &offered,
                 key,
+                at,
+                passed: &passed,
             };
             let (proved, back) = self.prove(plan, step, &asked)?;
             let against = (!proved.passed).then(|| proved.points.clone().unwrap_or_default());
+            if proved.passed {
+                passed.push(passed_words(proof, &proved.asked));
+            }
             attempt.proofs.push(proved);
             if against.is_some() {
                 attempt.back = back;
@@ -1459,9 +1477,9 @@ impl<'a> Runner<'a> {
             proof,
             values,
             answer,
-            worker,
             offered,
             ref key,
+            ..
         } = *asked;
         let by = prover_name(proof.by);
         let result = |asked: String, points: Option<String>| ProofRecord {
@@ -1486,34 +1504,22 @@ impl<'a> Runner<'a> {
                 }
             }
             Prover::Agent => {
-                let named = format!("{key}/agent");
-                let judge =
-                    self.agent_named(step, proof.agent.as_deref(), values, worker, named)?;
-                let check = fill(proof.check.as_deref().unwrap_or_default(), values);
-                let request = Request {
-                    role: Role::Judge,
-                    prompt: judge_prompt(plan, step, values, answer, &check, offered),
-                    agent: judge,
-                    model: proof.model.clone(),
-                    tools: vec!["read"],
-                    guard: Some(format!(
-                        "the agent that proved the step {} changed the folder, but it may only read",
-                        step.id
-                    )),
-                };
-                let said = self.ask(key.clone(), request)?;
-                let points = verdict(&said);
-                let back = points
-                    .as_deref()
-                    .map(|points| named_in_points(points, offered))
-                    .unwrap_or_default();
+                let (check, points, back) = self.prove_by_agent(plan, step, asked)?;
                 Ok((result(check, points), back))
             }
             Prover::Person => {
                 let people =
                     self.people(step, proof.person.as_ref(), values, &format!("{key}/"))?;
                 let question = match &proof.ask {
-                    Some(ask) if !ask.trim().is_empty() => fill(ask, values),
+                    Some(ask) if !ask.trim().is_empty() && answer.trim().is_empty() => {
+                        fill(ask, values)
+                    }
+                    Some(ask) if !ask.trim().is_empty() => format!(
+                        "{}\nThe answer of the step {}:\n{}\n",
+                        fill(ask, values),
+                        step.id,
+                        answer.trim()
+                    ),
                     _ => format!(
                         "Do you approve the step {}, “{}”? Its answer:\n{answer}\n",
                         step.id,
@@ -1540,6 +1546,59 @@ impl<'a> Runner<'a> {
                 }
             }
         }
+    }
+
+    /// Asks another agent to prove the work: what it was asked to find true, its points against the work, and the
+    /// earlier steps they send it back to.
+    fn prove_by_agent(
+        &mut self,
+        plan: &Plan,
+        step: &Step,
+        asked: &Asked<'_>,
+    ) -> Result<(String, Option<String>, Vec<String>), Halt> {
+        let Asked {
+            proof,
+            values,
+            answer,
+            worker,
+            offered,
+            ref key,
+            at,
+            passed,
+        } = *asked;
+        let named = format!("{key}/agent");
+        let judge = self.agent_named(step, proof.agent.as_deref(), values, worker, named)?;
+        let check = fill(proof.check.as_deref().unwrap_or_default(), values);
+        let changed = if self.journal.knows(key) {
+            None
+        } else {
+            self.before
+                .get(at)
+                .map(|before| folder::changed(before, &folder::snapshot(&self.folder)))
+        };
+        let witness = Witness {
+            answer,
+            passed,
+            changed: changed.as_deref(),
+        };
+        let request = Request {
+            role: Role::Judge,
+            prompt: judge_prompt(plan, step, values, &witness, &check, offered),
+            agent: judge,
+            model: proof.model.clone(),
+            tools: vec!["read"],
+            guard: Some(format!(
+                "the agent that proved the step {} changed the folder, but it may only read",
+                step.id
+            )),
+        };
+        let said = self.ask(key.clone(), request)?;
+        let points = verdict(&said);
+        let back = points
+            .as_deref()
+            .map(|points| named_in_points(points, offered))
+            .unwrap_or_default();
+        Ok((check, points, back))
     }
 
     /// Checks the needs of a proof in the folder, or recalls what was missing when the run was given that before:
@@ -1680,6 +1739,32 @@ struct Asked<'a> {
     worker: Option<&'a str>,
     offered: &'a [String],
     key: String,
+    /// The key of the attempt the proof is asked of.
+    at: &'a str,
+    /// The proofs of this attempt that passed before this one, in words.
+    passed: &'a [String],
+}
+
+/// What an agent that proves work is shown of it.
+struct Witness<'a> {
+    answer: &'a str,
+    /// The proofs that passed before, in words.
+    passed: &'a [String],
+    /// The files the work changed, when the runner knows.
+    changed: Option<&'a [String]>,
+}
+
+/// A proof that passed, in words, for the proofs asked after it.
+fn passed_words(proof: &Proof, asked: &str) -> String {
+    match proof.by {
+        Prover::Algorithm if proof.run.is_some() => format!("The command `{asked}` ended with 0."),
+        Prover::Algorithm => format!("These are there: {asked}."),
+        Prover::Agent => format!("Another agent found this true: “{asked}”"),
+        Prover::Person => format!(
+            "A person approved: {}",
+            asked.lines().next().unwrap_or_default()
+        ),
+    }
 }
 
 /// What the run knows of the order of a plan's steps.
@@ -2013,21 +2098,52 @@ fn fix_prompt(plan: &Plan, step: &Step, line: &str, points: &str) -> String {
     )
 }
 
+/// How many changed files a proving agent is shown by name.
+const SHOWN_FILES: usize = 40;
+
 fn judge_prompt(
     plan: &Plan,
     step: &Step,
     values: &Values,
-    answer: &str,
+    witness: &Witness<'_>,
     check: &str,
     offered: &[String],
 ) -> String {
     let mut prompt = format!(
         "You prove another agent's work. Only read: do not change the folder.\n\nThe wish: {}\n\nThe step {}: {}\n\n\
-         Its answer:\n{answer}\n\nFind whether this is true: “{check}”\n\n\
-         Answer PASS or FAIL on the first line. After FAIL, give the points against the work.\n",
+         Its answer:\n{}\n\n",
         plan.wish,
         step.id,
-        fill(&step.what, values)
+        fill(&step.what, values),
+        witness.answer
+    );
+    if !witness.passed.is_empty() {
+        prompt.push_str("Already passed, before you:\n");
+        for passed in witness.passed {
+            let _ = writeln!(prompt, "- {passed}");
+        }
+        prompt.push('\n');
+    }
+    match witness.changed {
+        Some([]) => prompt.push_str("The work changed no file in the folder.\n\n"),
+        Some(changed) => {
+            prompt.push_str(
+                "Files the work changed, added or removed (steps working at the same time may have changed some):\n",
+            );
+            for path in changed.iter().take(SHOWN_FILES) {
+                let _ = writeln!(prompt, "- {path}");
+            }
+            if changed.len() > SHOWN_FILES {
+                let _ = writeln!(prompt, "- and {} more", changed.len() - SHOWN_FILES);
+            }
+            prompt.push('\n');
+        }
+        None => {}
+    }
+    let _ = write!(
+        prompt,
+        "Find whether this is true: “{check}”\n\n\
+         Answer PASS or FAIL on the first line. After FAIL, give the points against the work.\n"
     );
     if !offered.is_empty() {
         let _ = writeln!(

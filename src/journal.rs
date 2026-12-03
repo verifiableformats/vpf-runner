@@ -75,6 +75,16 @@ impl Journal {
         }
     }
 
+    /// Whether the run was given anything under `key` before.
+    pub fn knows(&self, key: &str) -> bool {
+        self.places.contains_key(key)
+    }
+
+    /// Whether the run was given anything under a key that starts with `prefix`: whether that part of it began.
+    pub fn begun(&self, prefix: &str) -> bool {
+        self.places.keys().any(|key| key.starts_with(prefix))
+    }
+
     /// The entries, in the order they were given.
     pub fn entries(&self) -> Vec<Entry> {
         self.entries.clone()
@@ -113,6 +123,8 @@ mod tests {
         );
         assert_eq!(again.time, "2027-03-01T11:00:00Z".parse().expect("a time"));
         assert_eq!(again.recall::<String>("b/0/work"), None);
+        assert!(again.knows("a/0/work") && !again.knows("a/0"));
+        assert!(again.begun("a/0/") && !again.begun("a/1/"));
         assert_eq!(stamp("x"), stamp("x"));
         assert_ne!(stamp("x"), stamp("y"));
     }
