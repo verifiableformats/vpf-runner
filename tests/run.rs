@@ -20,8 +20,8 @@ fn commands_run_in_order_and_fill_references() {
                { "id": "greet", "do": "Greet {{name}}.", "by": "algorithm", "run": "echo hello {{ name }}" }
              ] }"#,
     );
-    let (mut agent, mut person) = (no_agent(), Scripted::default());
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "Ana");
+    let (agent, mut person) = (no_agent(), Scripted::default());
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "Ana");
 
     assert_eq!(record.outcome, Outcome::Done);
     assert_eq!(record.steps[0].answer.as_deref(), Some("Ana"));
@@ -44,14 +44,14 @@ fn refused_work_goes_back_with_the_points() {
                  "proof": { "by": "algorithm", "needs": [{ "need": "files", "path": "report.md" }] } }
              ] }"#,
     );
-    let (mut agent, requests) = agent(move |_, count| {
+    let (agent, requests) = agent(move |_, count| {
         if count == 1 {
             fs::write(path.join("report.md"), "# Report").expect("a file");
         }
         said(&format!("attempt {count}"))
     });
     let mut person = Scripted::default();
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     assert_eq!(record.outcome, Outcome::Done);
     assert_eq!(record.steps[0].attempts.len(), 2);
@@ -79,13 +79,13 @@ fn another_agent_proves_and_only_reads() {
                  "proof": { "by": "agent", "agent": "editor", "check": "{{title}} is short." } }
              ] }"#,
     );
-    let (mut agent, requests) = agent(|request, count| match (request.role, count) {
+    let (agent, requests) = agent(|request, count| match (request.role, count) {
         (Role::Work, _) => said("A title"),
         (Role::Judge, 1) => said("FAIL\nIt is not catchy."),
         _ => said("PASS"),
     });
     let mut person = Scripted::default();
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     assert_eq!(record.outcome, Outcome::Done);
     let attempts = &record.steps[0].attempts;
@@ -120,7 +120,7 @@ fn a_proving_agent_that_changes_the_folder_stops_the_run() {
                  "proof": { "by": "agent", "check": "It is short." } }
              ] }"#,
     );
-    let (mut agent, _) = agent(move |request, _| {
+    let (agent, _) = agent(move |request, _| {
         if request.role == Role::Judge {
             assert_eq!(request.tools, ["read"]);
             fs::write(path.join("sneaky.txt"), "x").expect("a file");
@@ -128,7 +128,7 @@ fn a_proving_agent_that_changes_the_folder_stops_the_run() {
         said("PASS")
     });
     let mut person = Scripted::default();
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     let Outcome::Stopped(reason) = record.outcome else {
         panic!("the run went on");
@@ -147,13 +147,13 @@ fn an_agent_without_write_may_not_change_the_folder() {
                  "proof": { "by": "person" } }
              ] }"#,
     );
-    let (mut agent, _) = agent(move |request, _| {
+    let (agent, _) = agent(move |request, _| {
         assert_eq!(request.tools, ["read", "internet"]);
         fs::write(path.join("notes.txt"), "x").expect("a file");
         said("A summary")
     });
     let mut person = Scripted::new(&["yes"]);
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     let Outcome::Stopped(reason) = record.outcome else {
         panic!("the run went on");
@@ -168,8 +168,8 @@ fn after_the_repeats_the_person_decides() {
         r#"{ "$schema": "vpf/1.1", "wish": "Green tests", "limits": { "repeats": 2 },
              "steps": [ { "id": "test", "do": "Run the tests.", "by": "algorithm", "run": "echo red; exit 1" } ] }"#,
     );
-    let (mut agent, mut person) = (no_agent(), Scripted::new(&["yes", "no"]));
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let (agent, mut person) = (no_agent(), Scripted::new(&["yes", "no"]));
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     assert!(matches!(record.outcome, Outcome::Stopped(_)));
     assert_eq!(record.steps[0].attempts.len(), 4);
@@ -196,13 +196,13 @@ fn an_agent_behind_a_command_fixes_its_way() {
                  "proof": { "by": "algorithm", "needs": [{ "need": "files", "path": "ready.txt" }] } }
              ] }"#,
     );
-    let (mut agent, requests) = agent(move |request, _| {
+    let (agent, requests) = agent(move |request, _| {
         assert_eq!(request.role, Role::Fix);
         fs::write(path.join("ready.txt"), "x").expect("a file");
         said("I added ready.txt")
     });
     let mut person = Scripted::default();
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     assert_eq!(record.outcome, Outcome::Done);
     assert_eq!(record.steps[0].answer.as_deref(), Some("built"));
@@ -231,9 +231,9 @@ fn the_person_answers_and_approves() {
                  "proof": { "by": "person", "ask": "Send “{{letter}}”?" } }
              ] }"#,
     );
-    let (mut agent, requests) = agent(|_, count| said(&format!("Dear Ana ({count})")));
+    let (agent, requests) = agent(|_, count| said(&format!("Dear Ana ({count})")));
     let mut person = Scripted::new(&["Ana", "no: too short", "yes"]);
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     assert_eq!(record.outcome, Outcome::Done);
     assert_eq!(record.steps[0].answer.as_deref(), Some("Ana"));
@@ -259,8 +259,8 @@ fn a_person_who_does_not_answer_leaves_the_run_waiting() {
         r#"{ "$schema": "vpf/1.1", "wish": "A name",
              "steps": [ { "id": "name", "do": "Say a name.", "by": "person" } ] }"#,
     );
-    let (mut agent, mut person) = (no_agent(), Scripted::default());
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let (agent, mut person) = (no_agent(), Scripted::default());
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     assert!(matches!(record.outcome, Outcome::Waiting(_)));
 }
@@ -281,8 +281,8 @@ fn another_plan_runs_as_a_step() {
                { "id": "loud", "do": "Shout it.", "by": "algorithm", "run": "echo {{greet}}!" }
              ] }"#,
     );
-    let (mut agent, mut person) = (no_agent(), Scripted::default());
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let (agent, mut person) = (no_agent(), Scripted::default());
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     assert_eq!(record.outcome, Outcome::Done);
     assert_eq!(record.steps[0].answer.as_deref(), Some("hello Ana"));
@@ -302,8 +302,8 @@ fn a_missing_or_looping_plan_stops_the_run() {
         let plan = plan(&format!(
             r#"{{ "$schema": "vpf/1.1", "wish": "W", "steps": [ {{ "id": "a", "do": "A.", "by": "plan", "plan": "{name}" }} ] }}"#
         ));
-        let (mut agent, mut person) = (no_agent(), Scripted::default());
-        let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+        let (agent, mut person) = (no_agent(), Scripted::default());
+        let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
         let Outcome::Stopped(reason) = record.outcome else {
             panic!("{name} ran");
         };
@@ -318,8 +318,8 @@ fn the_run_stops_at_its_time() {
         r#"{ "$schema": "vpf/1.1", "wish": "Slow",
              "steps": [ { "id": "wait", "do": "Wait.", "by": "algorithm", "run": "sleep 5" } ] }"#,
     );
-    let (mut agent, mut person) = (no_agent(), Scripted::default());
-    let mut runner = Runner::new(folder.path(), &mut agent, &mut person);
+    let (agent, mut person) = (no_agent(), Scripted::default());
+    let mut runner = Runner::new(folder.path(), &agent, &mut person);
     runner.time_limit(Duration::from_millis(300));
     let started = std::time::Instant::now();
     let record = runner.run(&plan, "");
@@ -339,12 +339,12 @@ fn the_run_stops_at_its_cost() {
              "steps": [ { "id": "a", "do": "A.", "by": "agent",
                           "proof": { "by": "algorithm", "run": "exit 1" } } ] }"#,
     );
-    let (mut agent, requests) = agent(|_, _| AgentAnswer {
+    let (agent, requests) = agent(|_, _| AgentAnswer {
         text: "a".to_owned(),
         cost: Some(0.6),
     });
     let mut person = Scripted::default();
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     let Outcome::Stopped(reason) = record.outcome else {
         panic!("the run went on");
@@ -361,12 +361,12 @@ fn an_unmeasured_cost_is_told() {
         r#"{ "$schema": "vpf/1.1", "wish": "Cheap", "limits": { "cost": 1 },
              "steps": [ { "id": "a", "do": "A.", "by": "agent", "proof": { "by": "person" } } ] }"#,
     );
-    let (mut agent, _) = agent(|_, _| AgentAnswer {
+    let (agent, _) = agent(|_, _| AgentAnswer {
         text: "a".to_owned(),
         cost: None,
     });
     let mut person = Scripted::new(&["yes"]);
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     assert_eq!(record.outcome, Outcome::Done);
     assert!(record.cost_unmeasured);
@@ -381,11 +381,11 @@ fn records_are_kept_and_the_month_is_kept_to() {
              "steps": [ { "id": "a", "do": "A.", "by": "agent", "proof": { "by": "person" } } ] }"#,
     );
     let run = |folder: &Path, person: &mut Scripted| {
-        let (mut agent, _) = agent(|_, _| AgentAnswer {
+        let (agent, _) = agent(|_, _| AgentAnswer {
             text: "a".to_owned(),
             cost: Some(5.0),
         });
-        let mut runner = Runner::new(folder, &mut agent, person);
+        let mut runner = Runner::new(folder, &agent, person);
         runner.keep_records("monthly");
         runner.run(&plan, "")
     };

@@ -2,9 +2,8 @@
 
 #![allow(dead_code)]
 
-use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use jiff::{SignedDuration, Timestamp};
 use vpf::Plan;
@@ -83,7 +82,15 @@ impl Person for Scripted {
     }
 }
 
-pub type Requests = Rc<RefCell<Vec<Request>>>;
+/// What an agent was asked, in the order it was asked.
+#[derive(Clone, Default)]
+pub struct Requests(Arc<Mutex<Vec<Request>>>);
+
+impl Requests {
+    pub fn borrow(&self) -> MutexGuard<'_, Vec<Request>> {
+        self.0.lock().expect("the requests")
+    }
+}
 
 /// What an agent was asked.
 #[derive(Clone, Debug)]
@@ -93,22 +100,27 @@ pub struct Request {
     pub agent: Option<String>,
 }
 
-/// An agent played by a closure, keeping each request it was given.
+/// An agent played by a closure, keeping each request it was given. It answers one request at a time.
 pub fn agent(
-    mut answer: impl FnMut(&AgentRequest<'_>, usize) -> AgentAnswer,
+    answer: impl FnMut(&AgentRequest<'_>, usize) -> AgentAnswer + Send,
 ) -> (
-    impl FnMut(&AgentRequest<'_>) -> Result<AgentAnswer, String>,
+    impl Fn(&AgentRequest<'_>) -> Result<AgentAnswer, String> + Sync,
     Requests,
 ) {
-    let requests: Requests = Rc::default();
-    let kept = Rc::clone(&requests);
+    let requests = Requests::default();
+    let kept = requests.clone();
+    let answer = Mutex::new(answer);
     let agent = move |request: &AgentRequest<'_>| {
-        let count = kept.borrow().len();
-        kept.borrow_mut().push(Request {
-            role: request.role,
-            prompt: request.prompt.clone(),
-            agent: request.agent.map(str::to_owned),
-        });
+        let mut answer = answer.lock().expect("the agent");
+        let count = {
+            let mut kept = kept.borrow();
+            kept.push(Request {
+                role: request.role,
+                prompt: request.prompt.clone(),
+                agent: request.agent.map(str::to_owned),
+            });
+            kept.len() - 1
+        };
         Ok(answer(request, count))
     };
     (agent, requests)
@@ -121,22 +133,46 @@ pub fn said(text: &str) -> AgentAnswer {
     }
 }
 
-pub fn no_agent() -> impl FnMut(&AgentRequest<'_>) -> Result<AgentAnswer, String> {
+pub fn no_agent() -> impl Fn(&AgentRequest<'_>) -> Result<AgentAnswer, String> + Sync {
     |_: &AgentRequest<'_>| Err("no agent in this test".to_owned())
+}
+
+/// A value shared between threads, read and changed as a `RefCell` would be.
+#[derive(Default)]
+pub struct Shared<T>(Arc<Mutex<T>>);
+
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> Shared<T> {
+    pub fn new(value: T) -> Self {
+        Self(Arc::new(Mutex::new(value)))
+    }
+
+    pub fn borrow(&self) -> MutexGuard<'_, T> {
+        self.0.lock().expect("the value")
+    }
+
+    pub fn borrow_mut(&self) -> MutexGuard<'_, T> {
+        self.borrow()
+    }
 }
 
 /// A clock the test moves: waiting jumps to the time waited for, and each wait is kept.
 #[derive(Clone)]
 pub struct TestClock {
-    pub now: Rc<RefCell<Timestamp>>,
-    pub waits: Rc<RefCell<Vec<Timestamp>>>,
+    pub now: Shared<Timestamp>,
+    pub waits: Shared<Vec<Timestamp>>,
 }
 
 impl TestClock {
     pub fn at(text: &str) -> Self {
         Self {
-            now: Rc::new(RefCell::new(text.parse().expect("a time"))),
-            waits: Rc::default(),
+            now: Shared::new(text.parse().expect("a time")),
+            waits: Shared::default(),
         }
     }
 
@@ -154,8 +190,9 @@ impl Clock for TestClock {
 
     fn wait_until(&mut self, at: Timestamp) {
         self.waits.borrow_mut().push(at);
-        if at > *self.now.borrow() {
-            *self.now.borrow_mut() = at;
+        let mut now = self.now.borrow_mut();
+        if at > *now {
+            *now = at;
         }
     }
 }

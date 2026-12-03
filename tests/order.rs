@@ -15,6 +15,13 @@ fn log(folder: &std::path::Path) -> String {
     fs::read_to_string(folder.join("log")).unwrap_or_default()
 }
 
+/// The lines of the log, in order of their words.
+fn lines(folder: &std::path::Path) -> Vec<String> {
+    let mut lines: Vec<String> = log(folder).lines().map(str::to_owned).collect();
+    lines.sort();
+    lines
+}
+
 #[test]
 fn a_step_that_waits_for_none_does_not_wait_for_the_one_before() {
     let folder = tempfile::tempdir().expect("a folder");
@@ -26,9 +33,9 @@ fn a_step_that_waits_for_none_does_not_wait_for_the_one_before() {
                { "id": "both",  "do": "Join.",  "by": "algorithm", "run": "echo both >> log", "after": ["slow", "quick"] }
              ] }"#,
     );
-    let (mut agent, mut person) = (no_agent(), Scripted::default());
+    let (agent, mut person) = (no_agent(), Scripted::default());
     let clock = TestClock::at("2027-03-01T10:00:00Z");
-    let mut runner = Runner::new(folder.path(), &mut agent, &mut person);
+    let mut runner = Runner::new(folder.path(), &agent, &mut person);
     runner.clock(Box::new(clock.clone()));
     let record = runner.run(&plan, "");
 
@@ -53,8 +60,8 @@ fn a_choice_takes_one_path_and_skips_the_others() {
                  "after": ["employee", "contractor"] }
              ] }"#,
     );
-    let (mut agent, mut person) = (no_agent(), Scripted::new(&["  contractor "]));
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let (agent, mut person) = (no_agent(), Scripted::new(&["  contractor "]));
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     assert_eq!(record.outcome, Outcome::Done);
     assert_eq!(person.asks[0].choices, ["employee", "contractor"]);
@@ -75,9 +82,9 @@ fn an_answer_that_is_not_a_choice_is_refused_with_the_choices() {
                  "proof": { "by": "algorithm", "run": "true" } }
              ] }"#,
     );
-    let (mut agent, requests) = agent(|_, count| said(if count == 0 { "maybe" } else { " yes\n" }));
+    let (agent, requests) = agent(|_, count| said(if count == 0 { "maybe" } else { " yes\n" }));
     let mut person = Scripted::default();
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     assert_eq!(record.outcome, Outcome::Done);
     assert_eq!(record.steps[0].answer.as_deref(), Some("yes"));
@@ -126,7 +133,7 @@ fn each_item_is_done_and_proven_on_its_own() {
                { "id": "count", "do": "Count.", "by": "algorithm", "run": "ls es | wc -l" }
              ] }"#,
     );
-    let (mut agent, requests) = agent(move |request, count| {
+    let (agent, requests) = agent(move |request, count| {
         let item = if request.prompt.contains("Translate a.md") {
             "a.md"
         } else {
@@ -139,7 +146,7 @@ fn each_item_is_done_and_proven_on_its_own() {
         said(&format!("did {item}"))
     });
     let mut person = Scripted::default();
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     assert_eq!(record.outcome, Outcome::Done);
     let translate = &record.steps[1];
@@ -177,8 +184,8 @@ fn items_of_a_json_list_and_fields_of_a_json_answer_are_filled() {
                  "after": ["deep"] }
              ] }"#,
     );
-    let (mut agent, mut person) = (no_agent(), Scripted::default());
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let (agent, mut person) = (no_agent(), Scripted::default());
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     assert_eq!(record.outcome, Outcome::Done);
     let answer: Value =
@@ -208,8 +215,8 @@ fn a_step_for_named_people_is_given_to_them() {
                { "id": "mine", "do": "Read it.", "by": "person" }
              ] }"#,
     );
-    let (mut agent, mut person) = (no_agent(), Scripted::new(&["ok", "signed", "yes", "read"]));
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let (agent, mut person) = (no_agent(), Scripted::new(&["ok", "signed", "yes", "read"]));
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     assert_eq!(record.outcome, Outcome::Done);
     assert_eq!(person.asks[0].people, ["carlos", "marta"]);
@@ -239,9 +246,9 @@ fn a_person_sends_refused_work_back_to_the_step_it_is_about() {
     let plan = report(
         r#"{ "by": "person", "ask": "Is the report right?", "back_to": ["intro", "numbers", "ending"] }"#,
     );
-    let (mut agent, requests) = agent(|_, count| said(&format!("N{count}")));
+    let (agent, requests) = agent(|_, count| said(&format!("N{count}")));
     let mut person = Scripted::new(&["no>numbers: the numbers are wrong", "yes"]);
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     assert_eq!(record.outcome, Outcome::Done);
     assert_eq!(person.asks[0].back_to, ["intro", "numbers", "ending"]);
@@ -252,7 +259,11 @@ fn a_person_sends_refused_work_back_to_the_step_it_is_about() {
         "{}",
         requests[1].prompt
     );
-    assert_eq!(log(folder.path()), "intro\nending\nreport\nreport\n");
+    // The intro and the ending wait for none of each other, so they are written at the same time.
+    assert_eq!(
+        lines(folder.path()),
+        ["ending", "intro", "report", "report"]
+    );
     let report = &record.steps[3];
     assert_eq!(report.answer.as_deref(), Some("intro N1 ending"));
     assert_eq!(report.attempts.len(), 2);
@@ -268,9 +279,9 @@ fn a_command_names_the_steps_to_send_back_on_its_first_lines() {
         r#"{ "by": "algorithm", "run": "if [ -f ok ]; then exit 0; fi; touch ok; printf 'numbers\nthe totals are missing\n'; exit 1",
              "back_to": ["intro", "numbers", "ending"] }"#,
     );
-    let (mut agent, requests) = agent(|_, count| said(&format!("N{count}")));
+    let (agent, requests) = agent(|_, count| said(&format!("N{count}")));
     let mut person = Scripted::default();
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     assert_eq!(record.outcome, Outcome::Done);
     let requests = requests.borrow();
@@ -290,13 +301,13 @@ fn an_agent_names_the_steps_to_send_back_in_its_points() {
     let plan = report(
         r#"{ "by": "agent", "check": "The parts agree.", "back_to": ["intro", "numbers", "ending"] }"#,
     );
-    let (mut agent, requests) = agent(|request, count| match request.role {
+    let (agent, requests) = agent(|request, count| match request.role {
         Role::Judge if count == 1 => said("FAIL\nThe totals do not add up.\nBack to: numbers"),
         Role::Judge => said("PASS"),
         _ => said(&format!("N{count}")),
     });
     let mut person = Scripted::default();
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     assert_eq!(record.outcome, Outcome::Done);
     let requests = requests.borrow();
@@ -324,13 +335,17 @@ fn with_no_step_chosen_the_work_goes_back_to_its_own_step() {
     let plan = report(
         r#"{ "by": "person", "ask": "Is the report right?", "back_to": ["intro", "numbers", "ending"] }"#,
     );
-    let (mut agent, requests) = agent(|_, count| said(&format!("N{count}")));
+    let (agent, requests) = agent(|_, count| said(&format!("N{count}")));
     let mut person = Scripted::new(&["no: try again", "yes"]);
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     assert_eq!(record.outcome, Outcome::Done);
     assert_eq!(requests.borrow().len(), 1);
-    assert_eq!(log(folder.path()), "intro\nending\nreport\nreport\n");
+    // The intro and the ending wait for none of each other, so they are written at the same time.
+    assert_eq!(
+        lines(folder.path()),
+        ["ending", "intro", "report", "report"]
+    );
     assert_eq!(record.steps[3].attempts[0].back, Vec::<String>::new());
 }
 
@@ -348,9 +363,9 @@ fn work_sent_back_counts_toward_the_repeats_of_the_refused_step() {
                 r#""wish": "The report", "limits": { "repeats": 2 },"#,
             ),
     );
-    let (mut agent, _) = agent(|_, count| said(&format!("N{count}")));
+    let (agent, _) = agent(|_, count| said(&format!("N{count}")));
     let mut person = Scripted::new(&["no>numbers: wrong", "no>numbers: still wrong", "no"]);
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     let Outcome::Stopped(reason) = &record.outcome else {
         panic!("the run went on");
@@ -373,10 +388,10 @@ fn a_step_waits_for_its_time() {
                  "not_before": "2027-03-01T00:00Z" }
              ] }"#,
     );
-    let (mut agent, mut person) = (no_agent(), Scripted::default());
+    let (agent, mut person) = (no_agent(), Scripted::default());
     let clock = TestClock::at("2027-03-01T10:00:00Z");
     let record = {
-        let mut runner = Runner::new(folder.path(), &mut agent, &mut person);
+        let mut runner = Runner::new(folder.path(), &agent, &mut person);
         runner.clock(Box::new(clock.clone()));
         runner.run(&plan, "")
     };
@@ -401,13 +416,13 @@ fn late(reply: &str) -> (vpf_runner::Record, Scripted) {
     let folder = tempfile::tempdir().expect("a folder");
     let clock = TestClock::at("2027-03-01T10:00:00Z");
     let moved = clock.clone();
-    let (mut agent, _) = agent(move |_, _| {
+    let (agent, _) = agent(move |_, _| {
         moved.pass(SignedDuration::from_hours(2));
         said("not yet")
     });
     let mut person = Scripted::new(&[reply]);
     let record = {
-        let mut runner = Runner::new(folder.path(), &mut agent, &mut person);
+        let mut runner = Runner::new(folder.path(), &agent, &mut person);
         runner.clock(Box::new(clock));
         runner.run(&plan(LATE), "")
     };
@@ -443,9 +458,9 @@ fn the_run_stops_at_its_deadline() {
         r#"{ "$schema": "vpf/1.1", "wish": "Soon", "limits": { "deadline": "PT1H" },
              "steps": [ { "id": "later", "do": "Later.", "by": "algorithm", "run": "echo later", "not_before": "PT2H" } ] }"#,
     );
-    let (mut agent, mut person) = (no_agent(), Scripted::default());
+    let (agent, mut person) = (no_agent(), Scripted::default());
     let clock = TestClock::at("2027-03-01T10:00:00Z");
-    let mut runner = Runner::new(folder.path(), &mut agent, &mut person);
+    let mut runner = Runner::new(folder.path(), &agent, &mut person);
     runner.clock(Box::new(clock));
     let record = runner.run(&plan, "");
 
@@ -467,7 +482,7 @@ fn an_agent_named_by_an_empty_reference_is_asked_of_the_person() {
                  "proof": { "by": "agent", "agent": "writer", "check": "It is written." } }
              ] }"#,
     );
-    let (mut agent, requests) = agent(|request, _| {
+    let (agent, requests) = agent(|request, _| {
         said(if request.role == Role::Judge {
             "PASS"
         } else {
@@ -475,7 +490,7 @@ fn an_agent_named_by_an_empty_reference_is_asked_of_the_person() {
         })
     });
     let mut person = Scripted::new(&["writer", "editor"]);
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     assert_eq!(record.outcome, Outcome::Done, "{}", person.all());
     let requests = requests.borrow();
@@ -495,8 +510,8 @@ fn more_than_two_hundred_items_are_asked_first() {
                { "id": "each", "do": "Each.", "by": "algorithm", "run": "echo {{item}}", "for_each": "lines" }
              ] }"#,
     );
-    let (mut agent, mut person) = (no_agent(), Scripted::new(&["no"]));
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let (agent, mut person) = (no_agent(), Scripted::new(&["no"]));
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     assert!(matches!(record.outcome, Outcome::Stopped(_)));
     assert!(person.all().contains("201"), "{}", person.all());
@@ -513,8 +528,8 @@ fn a_list_of_no_items_passes_with_an_empty_list() {
                { "id": "each", "do": "Each.", "by": "algorithm", "run": "echo {{item}}", "for_each": "lines" }
              ] }"#,
     );
-    let (mut agent, mut person) = (no_agent(), Scripted::default());
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let (agent, mut person) = (no_agent(), Scripted::default());
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     assert_eq!(record.outcome, Outcome::Done);
     assert_eq!(record.steps[1].answer.as_deref(), Some("[]"));
@@ -533,9 +548,9 @@ fn work_sent_back_to_a_step_for_each_item_reaches_every_item() {
                  "proof": { "by": "person", "ask": "Good?", "back_to": ["notes"] } }
              ] }"#,
     );
-    let (mut agent, requests) = agent(|_, count| said(&format!("note {count}")));
+    let (agent, requests) = agent(|_, count| said(&format!("note {count}")));
     let mut person = Scripted::new(&["no>notes: say what each one eats", "yes"]);
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     assert_eq!(record.outcome, Outcome::Done);
     let requests = requests.borrow();
@@ -551,5 +566,11 @@ fn work_sent_back_to_a_step_for_each_item_reaches_every_item() {
     assert_eq!(notes.items.len(), 2);
     assert_eq!(notes.items[0].attempts.len(), 2);
     assert_eq!(notes.items[1].attempts.len(), 2);
-    assert_eq!(notes.items[1].answer.as_deref(), Some("note 3"));
+    // The items are done again at the same time, so either may answer first.
+    let mut again: Vec<_> = notes.items.iter().map(|item| item.answer.clone()).collect();
+    again.sort();
+    assert_eq!(
+        again,
+        [Some("note 2".to_owned()), Some("note 3".to_owned())]
+    );
 }

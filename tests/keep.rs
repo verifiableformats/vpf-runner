@@ -33,8 +33,8 @@ fn a_detached_run_waits_for_a_named_person_and_goes_on_with_the_rest() {
                  "after": ["budget"] }
              ] }"#,
     );
-    let (mut agent, mut person) = (no_agent(), Scripted::default());
-    let record = Runner::new(folder.path(), &mut agent, &mut person)
+    let (agent, mut person) = (no_agent(), Scripted::default());
+    let record = Runner::new(folder.path(), &agent, &mut person)
         .detach(true)
         .run(&plan, "");
 
@@ -69,7 +69,7 @@ fn a_detached_run_waits_for_a_named_person_and_goes_on_with_the_rest() {
     record
         .reply(&key, Reply::Text("100".to_owned()), Some("ana"))
         .expect("Ana answers");
-    let record = Runner::new(folder.path(), &mut agent, &mut person)
+    let record = Runner::new(folder.path(), &agent, &mut person)
         .detach(true)
         .resume(&record);
 
@@ -95,12 +95,12 @@ fn a_resumed_run_asks_no_agent_again_and_keeps_its_cost() {
                { "id": "sent", "do": "Send.", "by": "algorithm", "run": "echo '{{letter}}' >> log" }
              ] }"#,
     );
-    let (mut first, requests) = agent(|_, _| vpf_runner::AgentAnswer {
+    let (first, requests) = agent(|_, _| vpf_runner::AgentAnswer {
         text: "Dear Ana".to_owned(),
         cost: Some(0.25),
     });
     let mut person = Scripted::default();
-    let record = Runner::new(folder.path(), &mut first, &mut person)
+    let record = Runner::new(folder.path(), &first, &mut person)
         .detach(true)
         .run(&plan, "");
     assert_eq!(requests.borrow().len(), 1);
@@ -111,8 +111,8 @@ fn a_resumed_run_asks_no_agent_again_and_keeps_its_cost() {
     record
         .reply(&asked[0].key, Reply::Yes, None)
         .expect("the person approves");
-    let mut none = no_agent();
-    let record = Runner::new(folder.path(), &mut none, &mut person)
+    let none = no_agent();
+    let record = Runner::new(folder.path(), &none, &mut person)
         .detach(true)
         .resume(&record);
 
@@ -131,9 +131,9 @@ fn refused_work_waits_for_its_agent_again_after_a_no() {
                  "proof": { "by": "person", "ask": "Send it?" } }
              ] }"#,
     );
-    let (mut writer, requests) = agent(|_, count| said(&format!("Draft {count}")));
+    let (writer, requests) = agent(|_, count| said(&format!("Draft {count}")));
     let mut person = Scripted::default();
-    let record = Runner::new(folder.path(), &mut writer, &mut person)
+    let record = Runner::new(folder.path(), &writer, &mut person)
         .detach(true)
         .run(&plan, "");
     let mut record = record;
@@ -148,7 +148,7 @@ fn refused_work_waits_for_its_agent_again_after_a_no() {
             None,
         )
         .expect("the person refuses");
-    let record = Runner::new(folder.path(), &mut writer, &mut person)
+    let record = Runner::new(folder.path(), &writer, &mut person)
         .detach(true)
         .resume(&record);
 
@@ -170,9 +170,9 @@ fn a_detached_run_holds_nothing_while_a_time_waits() {
                  "not_before": "P1D" }
              ] }"#,
     );
-    let (mut agent, mut person) = (no_agent(), Scripted::default());
+    let (agent, mut person) = (no_agent(), Scripted::default());
     let clock = TestClock::at("2027-03-01T10:00:00Z");
-    let record = Runner::new(folder.path(), &mut agent, &mut person)
+    let record = Runner::new(folder.path(), &agent, &mut person)
         .detach(true)
         .clock(Box::new(clock.clone()))
         .run(&plan, "");
@@ -183,7 +183,7 @@ fn a_detached_run_holds_nothing_while_a_time_waits() {
     assert!(clock.waits.borrow().is_empty(), "nothing is held");
 
     clock.pass(SignedDuration::from_hours(2));
-    let record = Runner::new(folder.path(), &mut agent, &mut person)
+    let record = Runner::new(folder.path(), &agent, &mut person)
         .detach(true)
         .clock(Box::new(clock.clone()))
         .resume(&record);
@@ -193,7 +193,7 @@ fn a_detached_run_holds_nothing_while_a_time_waits() {
     );
 
     clock.pass(SignedDuration::from_hours(22));
-    let record = Runner::new(folder.path(), &mut agent, &mut person)
+    let record = Runner::new(folder.path(), &agent, &mut person)
         .detach(true)
         .clock(Box::new(clock.clone()))
         .resume(&record);
@@ -213,8 +213,8 @@ fn each_item_waits_for_its_own_person_at_once() {
                  "for_each": "who" }
              ] }"#,
     );
-    let (mut agent, mut person) = (no_agent(), Scripted::default());
-    let record = Runner::new(folder.path(), &mut agent, &mut person)
+    let (agent, mut person) = (no_agent(), Scripted::default());
+    let record = Runner::new(folder.path(), &agent, &mut person)
         .detach(true)
         .run(&plan, "");
 
@@ -232,7 +232,7 @@ fn each_item_waits_for_its_own_person_at_once() {
     record
         .reply(&asked[1].key, Reply::Text("yes".to_owned()), Some("bo"))
         .expect("Bo answers first");
-    let record = Runner::new(folder.path(), &mut agent, &mut person)
+    let record = Runner::new(folder.path(), &agent, &mut person)
         .detach(true)
         .resume(&record);
     let still = waiting(&record);
@@ -243,7 +243,7 @@ fn each_item_waits_for_its_own_person_at_once() {
     record
         .reply(&asked[0].key, Reply::Text("I do".to_owned()), Some("ana"))
         .expect("Ana answers");
-    let record = Runner::new(folder.path(), &mut agent, &mut person)
+    let record = Runner::new(folder.path(), &agent, &mut person)
         .detach(true)
         .resume(&record);
     assert_eq!(record.outcome, Outcome::Done);
@@ -260,8 +260,8 @@ fn a_kept_run_is_loaded_and_goes_on_in_the_same_record() {
                { "id": "hello", "do": "Greet.", "by": "algorithm", "run": "echo 'hello {{name}}' >> log" }
              ] }"#,
     );
-    let (mut agent, mut person) = (no_agent(), Scripted::default());
-    let record = Runner::new(folder.path(), &mut agent, &mut person)
+    let (agent, mut person) = (no_agent(), Scripted::default());
+    let record = Runner::new(folder.path(), &agent, &mut person)
         .detach(true)
         .keep_records("names")
         .run(&plan, "");
@@ -278,7 +278,7 @@ fn a_kept_run_is_loaded_and_goes_on_in_the_same_record() {
     loaded
         .reply(&key, Reply::Text("Ana".to_owned()), None)
         .expect("an answer");
-    let ended = Runner::new(folder.path(), &mut agent, &mut person)
+    let ended = Runner::new(folder.path(), &agent, &mut person)
         .keep_records("names")
         .resume(&loaded);
 
@@ -295,8 +295,8 @@ fn a_question_no_one_answers_leaves_the_run_waiting() {
         r#"{ "$schema": "vpf/1.1", "wish": "A name",
              "steps": [ { "id": "name", "do": "Say a name.", "by": "person" } ] }"#,
     );
-    let (mut agent, mut person) = (no_agent(), Scripted::default());
-    let record = Runner::new(folder.path(), &mut agent, &mut person).run(&plan, "");
+    let (agent, mut person) = (no_agent(), Scripted::default());
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
     assert_eq!(person.asks.len(), 1, "the person at hand is asked first");
     assert!(matches!(waiting(&record)[0].wait, Wait::Answer(_)));
@@ -313,9 +313,9 @@ fn a_plan_may_change_while_its_run_waits() {
                { "id": "book",  "do": "Book a hotel.", "by": "algorithm", "run": "echo 'hotel {{where}} {{dates}}' >> log" }
              ] }"#,
     );
-    let (mut agent, mut person) = (no_agent(), Scripted::default());
+    let (agent, mut person) = (no_agent(), Scripted::default());
     let clock = TestClock::at("2027-03-01T10:00:00Z");
-    let record = Runner::new(folder.path(), &mut agent, &mut person)
+    let record = Runner::new(folder.path(), &agent, &mut person)
         .detach(true)
         .clock(Box::new(clock.clone()))
         .run(&first, "");
@@ -369,7 +369,7 @@ fn a_plan_may_change_while_its_run_waits() {
     record
         .reply(&key, Reply::Text("May".to_owned()), None)
         .expect("the answer asked before the change still counts");
-    let record = Runner::new(folder.path(), &mut agent, &mut person)
+    let record = Runner::new(folder.path(), &agent, &mut person)
         .detach(true)
         .clock(Box::new(clock.clone()))
         .resume(&record);
@@ -388,8 +388,8 @@ fn a_run_that_goes_on_tells_only_what_is_new() {
                { "id": "hello", "do": "Greet {{name}}.", "by": "algorithm", "run": "echo hello" }
              ] }"#,
     );
-    let (mut agent, mut person) = (no_agent(), Scripted::default());
-    let mut record = Runner::new(folder.path(), &mut agent, &mut person)
+    let (agent, mut person) = (no_agent(), Scripted::default());
+    let mut record = Runner::new(folder.path(), &agent, &mut person)
         .detach(true)
         .run(&plan, "");
     assert!(person.all().contains("Step 1 · first: Begin."));
@@ -399,7 +399,7 @@ fn a_run_that_goes_on_tells_only_what_is_new() {
         .reply(&key, Reply::Text("Ana".to_owned()), None)
         .expect("an answer");
     let mut later = Scripted::default();
-    let record = Runner::new(folder.path(), &mut agent, &mut later)
+    let record = Runner::new(folder.path(), &agent, &mut later)
         .detach(true)
         .resume(&record);
 
