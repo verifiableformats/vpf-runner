@@ -42,7 +42,9 @@ vpf-run monthly-sales-report.vpf.json --agent "my-agent" --asked "March"
 - Takes answers from the people a step names, from elsewhere, and new versions of a plan during a run, approved by the
   person who asked: the steps that ended stay as they were, and a step that started keeps its `id`, `by` and `do`.
 
-This version does one step at a time: steps that do not wait for each other still go one after the other.
+- Does the steps that wait for none of each other at the same time, and the items of a step, with at most 8 agents
+  and commands working at once (`--at-once`). An agent that may only read works while nothing else writes, so that
+  a change to the folder is known to be its own.
 
 ## Waiting and going on
 
@@ -101,7 +103,8 @@ Without an answer, the run waits for one.
 
 ## Library
 
-The crate `vpf-runner` holds the same runner as a library: `Runner` runs a plan with any `Agent` and any `Person`. A
+The crate `vpf-runner` holds the same runner as a library: `Runner` runs a plan with any `Agent` and any `Person`. An
+`Agent` may be asked from several threads at once, so it is `Sync`. A
 run that waits ends as `Outcome::Waiting`; `Record::reply` gives it answers, `Record::change` a new version of its plan,
 and `Runner::resume` goes on with it.
 

@@ -5,6 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
@@ -30,6 +32,9 @@ const ALL_TOOLS: [&str; 5] = ["read", "write", "commands", "internet", "screen"]
 
 /// Before a step is done for more items than this, the person is asked.
 const MANY_ITEMS: usize = 200;
+
+/// How many agents and commands work at once, unless the runner is told otherwise.
+const AT_ONCE: usize = 8;
 
 /// What the person may do when a step passes its deadline.
 const LATE: [&str; 3] = [
@@ -145,12 +150,13 @@ enum Ended {
 pub struct Runner<'a> {
     folder: PathBuf,
     plans: PathBuf,
-    agent: &'a mut dyn Agent,
+    agent: &'a dyn Agent,
     person: &'a mut dyn Person,
     clock: Box<dyn Clock + 'a>,
     time_cap: Option<Duration>,
     name: Option<String>,
     detach: bool,
+    at_once: usize,
     // What one run has used so far.
     end: Option<Timestamp>,
     repeats: u32,
@@ -164,11 +170,21 @@ pub struct Runner<'a> {
     waiting: Vec<Waiting>,
     /// What the person is told while the run goes over what it was given before, told once it goes past it.
     held: Vec<String>,
+    /// The agents and commands the run would ask now, to be started.
+    jobs: Vec<(String, Job)>,
+    /// The keys of the agents and commands working now.
+    working: HashSet<String>,
+    /// The keys of the agents and commands asked in this session, working or waiting for their turn.
+    asked: HashSet<String>,
+    /// Why agents and commands that ended could not answer, by key.
+    failures: HashMap<String, String>,
+    /// The soonest time a step waits for, and the step.
+    soonest: Option<(Timestamp, String)>,
 }
 
 impl<'a> Runner<'a> {
     /// A runner for plans that work in `folder`, finding other plans by name in the same folder.
-    pub fn new(folder: &Path, agent: &'a mut dyn Agent, person: &'a mut dyn Person) -> Self {
+    pub fn new(folder: &Path, agent: &'a dyn Agent, person: &'a mut dyn Person) -> Self {
         Self {
             folder: folder.to_owned(),
             plans: folder.to_owned(),
@@ -178,6 +194,7 @@ impl<'a> Runner<'a> {
             time_cap: None,
             name: None,
             detach: false,
+            at_once: AT_ONCE,
             end: None,
             repeats: 3,
             cost: 0.0,
@@ -189,6 +206,11 @@ impl<'a> Runner<'a> {
             journal: Journal::default(),
             waiting: Vec::new(),
             held: Vec::new(),
+            jobs: Vec::new(),
+            working: HashSet::new(),
+            asked: HashSet::new(),
+            failures: HashMap::new(),
+            soonest: None,
         }
     }
 
@@ -222,6 +244,13 @@ impl<'a> Runner<'a> {
     /// leaves it waiting, holding nothing, while the steps that do not wait for it go on.
     pub fn detach(&mut self, detach: bool) -> &mut Self {
         self.detach = detach;
+        self
+    }
+
+    /// Has no more than this many agents and commands work at once, 8 when not told. Steps that wait for none
+    /// of each other, and the items of a step, are done at the same time up to it.
+    pub fn at_once(&mut self, most: usize) -> &mut Self {
+        self.at_once = most.max(1);
         self
     }
 
@@ -305,22 +334,23 @@ impl<'a> Runner<'a> {
         self.cost_limit = limits.cost;
         self.unmeasured = false;
         self.told_unmeasured = false;
-        self.decisions = Vec::new();
-        self.stack = self.name.iter().cloned().collect();
-        self.journal = Journal::new(journal, started);
-        self.waiting = Vec::new();
         self.held = Vec::new();
+        self.failures = HashMap::new();
+        self.asked = HashSet::new();
 
         let spent = match (&self.name, limits.month) {
             (Some(name), Some(_)) if fresh => spent_this_month(&self.folder, name, started),
             _ => 0.0,
         };
-        let mut steps = Vec::new();
-        let ended = match limits.month {
-            Some(month) if spent >= month => Err(Halt::Stop(format!(
-                "this month's runs of the plan have spent {spent}, which reaches its limit of {month} for the month"
-            ))),
-            _ => self.steps(&plan, asked, &mut steps, ""),
+        let (ended, steps) = match limits.month {
+            Some(month) if spent >= month => {
+                self.journal = Journal::new(journal, started);
+                let reason = format!(
+                    "this month's runs of the plan have spent {spent}, which reaches its limit of {month} for the month"
+                );
+                (Err(Halt::Stop(reason)), Vec::new())
+            }
+            _ => self.waves(&plan, asked, started, journal),
         };
         self.told();
         let outcome = match ended {
@@ -362,6 +392,116 @@ impl<'a> Runner<'a> {
             }
         }
         record
+    }
+
+    /// Goes over the run again and again, from the start, with what it was given so far, until it ends or waits for
+    /// people or a time: each time over, it starts the agents and commands the steps would ask now, at once, and
+    /// goes over it again when one of them answers.
+    fn waves(
+        &mut self,
+        plan: &Plan,
+        asked: &str,
+        started: Timestamp,
+        mut entries: Vec<Entry>,
+    ) -> (Result<String, Halt>, Vec<StepRecord>) {
+        let agent = self.agent;
+        let folder = self.folder.clone();
+        thread::scope(|scope| {
+            let (send, receive) = mpsc::channel::<(String, Finished)>();
+            // The guard of each agent that may only read and works now, and the folder before they began.
+            let mut readers: HashMap<String, String> = HashMap::new();
+            let mut before: Option<u64> = None;
+            loop {
+                self.journal = Journal::new(entries.clone(), started);
+                self.cost = 0.0;
+                self.unmeasured = false;
+                self.decisions = Vec::new();
+                self.stack = self.name.iter().cloned().collect();
+                self.waiting = Vec::new();
+                self.jobs = Vec::new();
+                self.soonest = None;
+                let mut steps = Vec::new();
+                let ended = self.steps(plan, asked, &mut steps, "");
+                entries = self.journal.entries();
+
+                if !matches!(ended, Err(Halt::Stop(_))) {
+                    for (key, job) in std::mem::take(&mut self.jobs) {
+                        if self.working.len() >= self.at_once || self.working.contains(&key) {
+                            continue;
+                        }
+                        let guard = job.guard();
+                        // An agent that may only read works only while nothing writes, so that what it changes
+                        // is known to be its own.
+                        let writing = self.working.len() > readers.len();
+                        if guard.is_some() && writing || guard.is_none() && !readers.is_empty() {
+                            continue;
+                        }
+                        if let Some(guard) = guard {
+                            if readers.is_empty() {
+                                before = Some(folder::digest(&folder));
+                            }
+                            readers.insert(key.clone(), guard.to_owned());
+                        }
+                        self.working.insert(key.clone());
+                        let send = send.clone();
+                        let deadline = self.instant();
+                        let folder = &folder;
+                        scope.spawn(move || {
+                            let finished = job.run(agent, folder, deadline);
+                            let _ = send.send((key, finished));
+                        });
+                    }
+                }
+                if self.working.is_empty() || matches!(ended, Err(Halt::Stop(_))) {
+                    if let (Err(Halt::Pause), Some((at, step)), false) =
+                        (&ended, self.soonest.clone(), self.detach)
+                    {
+                        if self.working.is_empty() {
+                            self.tell(&format!("Waiting until {} for the step {step}.", words(at)));
+                            self.told();
+                            self.clock
+                                .wait_until(self.end.map_or(at, |end| end.min(at)));
+                            continue;
+                        }
+                    }
+                    self.working.clear();
+                    return (ended, steps);
+                }
+                let mut finished = Vec::new();
+                let first = match self.soonest.as_ref().map(|(at, _)| *at) {
+                    Some(at) => {
+                        let left = Duration::try_from(at.duration_since(self.clock.now()))
+                            .unwrap_or(Duration::ZERO);
+                        receive
+                            .recv_timeout(left.max(Duration::from_millis(10)))
+                            .ok()
+                    }
+                    None => receive.recv().ok(),
+                };
+                finished.extend(first);
+                finished.extend(receive.try_iter());
+                for (key, done) in finished {
+                    self.working.remove(&key);
+                    let now = self.clock.now();
+                    match done.value() {
+                        Ok(value) => entries.push(Entry {
+                            key: key.clone(),
+                            at: now,
+                            by: None,
+                            value,
+                        }),
+                        Err(why) => {
+                            self.failures.insert(key.clone(), why);
+                        }
+                    }
+                    if let Some(guard) = readers.remove(&key) {
+                        if readers.is_empty() && before.take() != Some(folder::digest(&folder)) {
+                            self.failures.insert(key, guard);
+                        }
+                    }
+                }
+            }
+        })
     }
 
     /// Now: the computer's clock, or while the run goes over what it was given before, the time of the last of it.
@@ -587,30 +727,26 @@ impl<'a> Runner<'a> {
         Ok(())
     }
 
-    /// Waits until a step's time. A detached run waits holding nothing, and a run going over what it was given
-    /// before does not wait for a time that has passed.
+    /// Waits for a step's time: the step waits, and the run waits for the soonest time once nothing else can go
+    /// on. A run going over what it was given before does not wait for a time that has passed.
     fn wait(&mut self, step: &Step, base: &str, at: Timestamp) -> Result<(), Halt> {
         if !self.journal.live && at <= self.clock.now() {
             self.journal.time = self.journal.time.max(at);
             return Ok(());
         }
-        if self.detach {
-            self.waiting.push(Waiting {
-                step: step.id.clone(),
-                key: format!("{base}{}@time", step.id),
-                wait: Wait::Time(at),
-            });
-            return Err(Halt::Pause);
+        if self
+            .soonest
+            .as_ref()
+            .is_none_or(|(soonest, _)| at < *soonest)
+        {
+            self.soonest = Some((at, step.id.clone()));
         }
-        self.tell(&format!(
-            "Waiting until {} for the step {}.",
-            words(at),
-            step.id
-        ));
-        self.go_live();
-        let until = self.end.map_or(at, |end| end.min(at));
-        self.clock.wait_until(until);
-        Ok(())
+        self.waiting.push(Waiting {
+            step: step.id.clone(),
+            key: format!("{base}{}@time", step.id),
+            wait: Wait::Time(at),
+        });
+        Err(Halt::Pause)
     }
 
     /// Finds the first step that may start, skipping the steps whose path was not taken on the way.
@@ -673,7 +809,8 @@ impl<'a> Runner<'a> {
     }
 
     fn within_limits(&self) -> Result<(), Halt> {
-        if self.end.is_some_and(|end| self.now() >= end) {
+        // The run's time is over when it is over now, even while the run goes over what it was given before.
+        if self.end.is_some_and(|end| self.clock.now() >= end) {
             return Err(Self::time_over().into());
         }
         match self.cost_limit {
@@ -1191,8 +1328,8 @@ impl<'a> Runner<'a> {
                 let request = Request {
                     role: Role::Work,
                     prompt,
-                    agent: worker,
-                    model: step.model.as_deref(),
+                    agent: worker.map(str::to_owned),
+                    model: step.model.clone(),
                     tools,
                     guard: (!may_write).then(|| {
                         format!(
@@ -1261,46 +1398,42 @@ impl<'a> Runner<'a> {
 
     /// Runs a command line in the folder, or recalls how it ended when the run was given that before.
     fn command(&mut self, key: String, line: &str) -> Result<command::Ended, Halt> {
-        if let Some((ended, _)) = self.recall(&key) {
-            return Ok(ended);
+        self.answered(key, || Job::Command {
+            line: line.to_owned(),
+        })
+    }
+
+    /// What an agent or command answered under `key`, when it has. Otherwise it is started, or keeps working, and
+    /// the step waits for it.
+    fn answered<T: DeserializeOwned>(
+        &mut self,
+        key: String,
+        job: impl FnOnce() -> Job,
+    ) -> Result<T, Halt> {
+        if let Some(why) = self.failures.get(&key) {
+            return Err(Halt::Stop(why.clone()));
         }
-        self.go_live();
-        let ended = command::run(line, &self.folder, &[], "", self.instant())
-            .map_err(|TimeOver| Halt::Stop(Self::time_over()))?;
-        self.keep(key, &ended);
-        Ok(ended)
+        if let Some((answer, _)) = self.recall(&key) {
+            return Ok(answer);
+        }
+        if self.asked.contains(&key) {
+            // What led to it was told when it was first asked.
+            self.held.clear();
+            self.journal.live = true;
+        } else {
+            self.go_live();
+            self.asked.insert(key.clone());
+        }
+        if !self.working.contains(&key) {
+            self.jobs.push((key, job()));
+        }
+        Err(Halt::Pause)
     }
 
     /// Asks the agent, or recalls its answer when the run was given it before. With a guard, the agent may not
     /// change the folder, and the run stops with the guard if it does.
-    fn ask(&mut self, key: String, request: Request<'_>) -> Result<String, Halt> {
-        let answer = if let Some((answer, _)) = self.recall::<AgentAnswer>(&key) {
-            answer
-        } else {
-            self.go_live();
-            let before = request.guard.as_ref().map(|_| folder::digest(&self.folder));
-            let asked = AgentRequest {
-                role: request.role,
-                prompt: request.prompt,
-                agent: request.agent,
-                model: request.model,
-                tools: request.tools,
-                folder: &self.folder,
-                deadline: self.instant(),
-            };
-            let answer = self.agent.ask(&asked);
-            if self.end.is_some_and(|end| self.clock.now() >= end) {
-                return Err(Self::time_over().into());
-            }
-            let answer = answer?;
-            if let (Some(before), Some(guard)) = (before, request.guard) {
-                if folder::digest(&self.folder) != before {
-                    return Err(guard.into());
-                }
-            }
-            self.keep(key, &answer);
-            answer
-        };
+    fn ask(&mut self, key: String, request: Request) -> Result<String, Halt> {
+        let answer: AgentAnswer = self.answered(key, || Job::Agent(request))?;
         if let Some(cost) = answer.cost {
             self.cost += cost;
         } else {
@@ -1360,8 +1493,8 @@ impl<'a> Runner<'a> {
                 let request = Request {
                     role: Role::Judge,
                     prompt: judge_prompt(plan, step, values, answer, &check, offered),
-                    agent: judge.as_deref(),
-                    model: proof.model.as_deref(),
+                    agent: judge,
+                    model: proof.model.clone(),
                     tools: vec!["read"],
                     guard: Some(format!(
                         "the agent that proved the step {} changed the folder, but it may only read",
@@ -1477,14 +1610,66 @@ struct Place<'k> {
 }
 
 /// What an agent is asked, before the runner adds the folder and the time left.
-struct Request<'r> {
+struct Request {
     role: Role,
     prompt: String,
-    agent: Option<&'r str>,
-    model: Option<&'r str>,
+    agent: Option<String>,
+    model: Option<String>,
     tools: Vec<&'static str>,
     /// When the agent may not change the folder: why the run stops if it does.
     guard: Option<String>,
+}
+
+/// An agent or a command a step asks, to work while the run goes on.
+enum Job {
+    Agent(Request),
+    Command { line: String },
+}
+
+/// What an agent or a command gave when it ended.
+enum Finished {
+    Agent(Result<AgentAnswer, String>),
+    Command(Result<command::Ended, TimeOver>),
+}
+
+impl Job {
+    /// Why the run stops when this agent changes the folder, for an agent that may only read.
+    fn guard(&self) -> Option<&str> {
+        match self {
+            Self::Agent(request) => request.guard.as_deref(),
+            Self::Command { .. } => None,
+        }
+    }
+
+    fn run(self, agent: &dyn Agent, folder: &Path, deadline: Option<Instant>) -> Finished {
+        match self {
+            Self::Agent(request) => Finished::Agent(agent.ask(&AgentRequest {
+                role: request.role,
+                prompt: request.prompt,
+                agent: request.agent.as_deref(),
+                model: request.model.as_deref(),
+                tools: request.tools,
+                folder,
+                deadline,
+            })),
+            Self::Command { line } => {
+                Finished::Command(command::run(&line, folder, &[], "", deadline))
+            }
+        }
+    }
+}
+
+impl Finished {
+    /// What to keep in the journal, or why the run stops.
+    fn value(self) -> Result<serde_json::Value, String> {
+        let kept = match self {
+            Self::Agent(answer) => serde_json::to_value(answer?),
+            Self::Command(ended) => {
+                serde_json::to_value(ended.map_err(|TimeOver| Runner::time_over())?)
+            }
+        };
+        kept.map_err(|error| error.to_string())
+    }
 }
 
 /// One proof to ask of an answer.

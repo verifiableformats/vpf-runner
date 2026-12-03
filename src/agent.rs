@@ -60,21 +60,22 @@ pub struct AgentAnswer {
     pub cost: Option<f64>,
 }
 
-/// Who answers when an agent is asked.
-pub trait Agent {
+/// Who answers when an agent is asked. Steps that wait for none of each other ask at the same time, from more
+/// than one thread.
+pub trait Agent: Sync {
     /// Asks the agent.
     ///
     /// # Errors
     ///
     /// Why the agent could not answer. The run stops.
-    fn ask(&mut self, request: &AgentRequest<'_>) -> Result<AgentAnswer, String>;
+    fn ask(&self, request: &AgentRequest<'_>) -> Result<AgentAnswer, String>;
 }
 
 impl<F> Agent for F
 where
-    F: FnMut(&AgentRequest<'_>) -> Result<AgentAnswer, String>,
+    F: Fn(&AgentRequest<'_>) -> Result<AgentAnswer, String> + Sync,
 {
-    fn ask(&mut self, request: &AgentRequest<'_>) -> Result<AgentAnswer, String> {
+    fn ask(&self, request: &AgentRequest<'_>) -> Result<AgentAnswer, String> {
         self(request)
     }
 }
@@ -100,7 +101,7 @@ impl CommandAgent {
 static ASKED: AtomicU64 = AtomicU64::new(0);
 
 impl Agent for CommandAgent {
-    fn ask(&mut self, request: &AgentRequest<'_>) -> Result<AgentAnswer, String> {
+    fn ask(&self, request: &AgentRequest<'_>) -> Result<AgentAnswer, String> {
         let cost_file = std::env::temp_dir().join(format!(
             "vpf-cost-{}-{}",
             std::process::id(),

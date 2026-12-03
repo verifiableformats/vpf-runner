@@ -45,6 +45,9 @@ struct Cli {
     /// Ask no one here and wait for no time: the run keeps what it waits for and ends, to go on later.
     #[arg(long)]
     detach: bool,
+    /// How many agents and commands may work at the same time.
+    #[arg(long, default_value_t = 8)]
+    at_once: usize,
     /// How often to look for changed files, in milliseconds.
     #[arg(long, default_value_t = 2000, hide = true)]
     poll_ms: u64,
@@ -96,6 +99,9 @@ enum Command {
         /// Ask no one here and wait for no time.
         #[arg(long)]
         detach: bool,
+        /// How many agents and commands may work at the same time.
+        #[arg(long, default_value_t = 8)]
+        at_once: usize,
         #[command(flatten)]
         folder: FolderArg,
         #[command(flatten)]
@@ -490,7 +496,7 @@ fn answer(
     ExitCode::SUCCESS
 }
 
-fn go(folder: &Path, id: Option<&str>, detach: bool, agent_line: &str) -> ExitCode {
+fn go(folder: &Path, id: Option<&str>, detach: bool, at_once: usize, agent_line: &str) -> ExitCode {
     let records = match id {
         Some(id) => match find_run(folder, id) {
             Ok(record) => vec![record],
@@ -507,7 +513,7 @@ fn go(folder: &Path, id: Option<&str>, detach: bool, agent_line: &str) -> ExitCo
     }
     let stdin = io::stdin();
     let mut person = Terminal::new(BufReader::new(stdin.lock()), io::stdout());
-    let mut agent = CommandAgent::new(agent_line);
+    let agent = CommandAgent::new(agent_line);
     let mut code = 0;
     for record in records {
         if !matches!(record.outcome, Outcome::Waiting(_)) {
@@ -528,9 +534,10 @@ fn go(folder: &Path, id: Option<&str>, detach: bool, agent_line: &str) -> ExitCo
             return ExitCode::from(2);
         }
         person.tell(&format!("Going on with {}: {}", record.id, record.wish));
-        let record = Runner::new(folder, &mut agent, &mut person)
+        let record = Runner::new(folder, &agent, &mut person)
             .plans_in(folder)
             .detach(detach)
+            .at_once(at_once)
             .resume(&record);
         code = match (code, ended(&mut person, &record)) {
             (1, _) | (_, 1) => 1,
@@ -590,6 +597,7 @@ fn main() -> ExitCode {
         Some(Command::Go {
             run,
             detach,
+            at_once,
             folder,
             agent,
         }) => match folder_of(folder) {
@@ -597,6 +605,7 @@ fn main() -> ExitCode {
                 &folder,
                 run.as_deref(),
                 *detach,
+                *at_once,
                 agent.agent.as_deref().unwrap_or_default(),
             ),
             Err(code) => code,
@@ -644,7 +653,7 @@ fn start(cli: &Cli) -> ExitCode {
 
     let stdin = io::stdin();
     let mut person = Terminal::new(BufReader::new(stdin.lock()), io::stdout());
-    let mut agent = CommandAgent::new(agent_line);
+    let agent = CommandAgent::new(agent_line);
     let start = plan.start();
 
     let passed = passed_dates(&plan, Timestamp::now());
@@ -674,10 +683,11 @@ fn start(cli: &Cli) -> ExitCode {
             &std::collections::HashMap::from([("asked".to_owned(), asked.clone())]),
         );
         person.tell(&format!("Running {name}: {wish}"));
-        let record = Runner::new(&folder, &mut agent, person)
+        let record = Runner::new(&folder, &agent, person)
             .plans_in(&plans)
             .keep_records(&name)
             .detach(cli.detach)
+            .at_once(cli.at_once)
             .run(&plan, &asked);
         ended(person, &record)
     };
