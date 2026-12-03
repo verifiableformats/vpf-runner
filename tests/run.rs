@@ -290,6 +290,30 @@ fn another_plan_runs_as_a_step() {
 }
 
 #[test]
+fn a_plans_step_gives_the_other_plan_what_it_asks() {
+    let folder = tempfile::tempdir().expect("a folder");
+    fs::write(
+        folder.path().join("greet.vpf.json"),
+        r#"{ "$schema": "vpf/1.1", "wish": "A greeting",
+             "steps": [ { "id": "hello", "do": "Greet.", "by": "algorithm", "run": "echo hello {{asked}}" } ] }"#,
+    )
+    .expect("a plan");
+    let plan = plan(
+        r#"{ "$schema": "vpf/1.1", "wish": "Greeted",
+             "steps": [
+               { "id": "pick", "do": "Pick a name.", "by": "algorithm", "run": "echo Ana" },
+               { "id": "greet", "do": "Greet the one picked, {{pick}}.", "by": "plan", "plan": "greet",
+                 "asked": "{{pick}}" }
+             ] }"#,
+    );
+    let (agent, mut person) = (no_agent(), Scripted::default());
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
+
+    assert_eq!(record.outcome, Outcome::Done);
+    assert_eq!(record.steps[1].answer.as_deref(), Some("hello Ana"));
+}
+
+#[test]
 fn a_missing_or_looping_plan_stops_the_run() {
     let folder = tempfile::tempdir().expect("a folder");
     fs::write(

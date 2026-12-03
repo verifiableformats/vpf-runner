@@ -107,3 +107,31 @@ fn the_person_who_proves_work_sees_its_answer() {
     );
     assert!(question.contains("I could not post it"), "{question}");
 }
+
+#[test]
+fn the_agent_that_proves_work_gets_the_tools_its_proof_names() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let plan = plan(
+        r#"{ "$schema": "vpf/1.1", "wish": "A brief with sources",
+             "steps": [
+               { "id": "brief", "do": "Write brief.md.", "by": "agent", "tools": ["read", "write", "internet"],
+                 "proof": [
+                   { "by": "agent", "check": "Its sources say it.", "tools": ["read", "internet"] },
+                   { "by": "agent", "check": "It is short." }
+                 ] }
+             ] }"#,
+    );
+    let (agent, requests) = agent(|request, _| match request.role {
+        Role::Work => said("Written."),
+        _ => said("PASS"),
+    });
+    let mut person = Scripted::default();
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
+
+    assert_eq!(record.outcome, Outcome::Done);
+    let requests = requests.borrow();
+    let judges: Vec<_> = requests.iter().filter(|r| r.role == Role::Judge).collect();
+    assert_eq!(judges.len(), 2);
+    assert_eq!(judges[0].tools, vec!["read", "internet"]);
+    assert_eq!(judges[1].tools, vec!["read"]);
+}

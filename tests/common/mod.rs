@@ -98,6 +98,7 @@ pub struct Request {
     pub role: Role,
     pub prompt: String,
     pub agent: Option<String>,
+    pub tools: Vec<&'static str>,
 }
 
 /// An agent played by a closure, keeping each request it was given. It answers one request at a time.
@@ -118,6 +119,7 @@ pub fn agent(
                 role: request.role,
                 prompt: request.prompt.clone(),
                 agent: request.agent.map(str::to_owned),
+                tools: request.tools.clone(),
             });
             kept.len() - 1
         };
