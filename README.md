@@ -93,10 +93,11 @@ the folder with the prompt on its input, and what it writes to its output is the
 The command must give the agent only the tools `VPF_TOOLS` names. An agent that proves gets `read`, and `internet`
 too when its proof names it. The runner also checks what it can: an agent whose tools leave out `write`, and every
 agent that proves, must not change the folder, and the run stops when one does (the folder's `.git` and `.vpf` are
-not counted). A proving agent is shown the work's answer, the proofs that passed before it and the files the work
-changed, and answers `PASS` or `FAIL` on its first line, and after `FAIL` the points against the work. A person who
-proves work is shown its answer with the question. When an agent does not write its cost, the run's cost is not
-measured, and the person is told when the plan has a cost limit.
+not counted). A proving agent is shown the work's answer, the proofs that passed before it, the files the work
+changed and the lines it changed in small text files. It judges only its own check, and answers `PASS` or `FAIL` on
+its first line, and after `FAIL` the points against the work. A person who proves work is shown its answer with the
+question. When an agent does not write its cost, the run's cost is not measured, and the person is told when the plan
+has a cost limit.
 
 ## The person
 

@@ -1572,14 +1572,18 @@ impl<'a> Runner<'a> {
         let changed = if self.journal.knows(key) {
             None
         } else {
-            self.before
-                .get(at)
-                .map(|before| folder::changed(before, &folder::snapshot(&self.folder)))
+            self.before.get(at).map(|before| {
+                let now = folder::snapshot(&self.folder);
+                let paths = folder::changed(before, &now);
+                let lines = folder::changes(before, &now, &paths);
+                (paths, lines)
+            })
         };
         let witness = Witness {
             answer,
             passed,
-            changed: changed.as_deref(),
+            changed: changed.as_ref().map(|(paths, _)| paths.as_slice()),
+            changes: changed.as_ref().map_or("", |(_, lines)| lines.as_str()),
         };
         let request = Request {
             role: Role::Judge,
@@ -1755,6 +1759,8 @@ struct Witness<'a> {
     passed: &'a [String],
     /// The files the work changed, when the runner knows.
     changed: Option<&'a [String]>,
+    /// The lines the work removed and added in the text files it changed, as a unified diff.
+    changes: &'a str,
 }
 
 /// A proof that passed, in words, for the proofs asked after it.
@@ -2143,9 +2149,15 @@ fn judge_prompt(
         }
         None => {}
     }
+    if !witness.changes.is_empty() {
+        prompt.push_str("The lines it removed (-) and added (+) in the text files:\n");
+        prompt.push_str(witness.changes);
+        prompt.push('\n');
+    }
     let _ = write!(
         prompt,
-        "Find whether this is true: “{check}”\n\n\
+        "Judge only whether this is true: “{check}”\n\
+         What already passed is settled: do not judge it again.\n\n\
          Answer PASS or FAIL on the first line. After FAIL, give the points against the work.\n"
     );
     if !offered.is_empty() {
