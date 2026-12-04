@@ -17,8 +17,8 @@ vpf-run monthly-sales-report.vpf.json --agent "my-agent" --asked "March"
   While no step can start, it waits for the soonest time.
 - Fills each reference before the text is used: `{{id}}`, `{{id.field}}` of a JSON answer, `{{asked}}` and
   `{{item}}`. A skipped step and a missing field give an empty text.
-- Takes the path a choice gives: an answer must be one of the step's `choices`, and a step whose `when` names another
-  answer is skipped.
+- Takes the path a choice gives: an answer must be one of the step's `choices`, or end with one on its last line,
+  and a step whose `when` names another answer is skipped.
 - Does a step with `for_each` once for each item of the answer it names, each proven and done again on its own, and
   answers with the JSON list of their answers. Asks the person before more than 200 items. The items are done at the
   same time, unless the step says `one_by_one`: then each item is proven before the next starts.

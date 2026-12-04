@@ -1052,7 +1052,7 @@ impl<'a> Runner<'a> {
             );
             let judged = work.and_then(|answer| {
                 let answer = match &step.choices {
-                    Some(_) => answer.trim().to_owned(),
+                    Some(choices) => chosen(&answer, choices),
                     None => answer,
                 };
                 let points = self.judge(
@@ -2020,6 +2020,17 @@ fn named_in_points(points: &str, offered: &[String]) -> Vec<String> {
         }
     }
     back
+}
+
+/// The choice an answer gives: the answer itself, or the choice on its last line when the words before explain it.
+fn chosen(answer: &str, choices: &[String]) -> String {
+    let answer = answer.trim();
+    let last = answer.lines().next_back().unwrap_or_default().trim();
+    if !choices.iter().any(|choice| choice == answer) && choices.iter().any(|choice| choice == last)
+    {
+        return last.to_owned();
+    }
+    answer.to_owned()
 }
 
 /// A JSON value with the references in every text inside it filled.
