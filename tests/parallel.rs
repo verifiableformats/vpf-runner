@@ -86,14 +86,12 @@ impl vpf_runner::Agent for Slow {
         }
         thread::sleep(Duration::from_millis(300));
         self.now.lock().expect("the count").0 -= 1;
-        Ok(AgentAnswer {
-            text: if request.prompt.contains("Answer PASS or FAIL") {
-                "PASS".to_owned()
-            } else {
-                "done".to_owned()
-            },
-            cost: Some(0.01),
-        })
+        let text = if request.prompt.contains("Answer PASS or FAIL") {
+            "PASS"
+        } else {
+            "done"
+        };
+        Ok(AgentAnswer::new(text).with_cost(0.01))
     }
 }
 

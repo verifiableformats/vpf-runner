@@ -391,10 +391,7 @@ fn the_run_stops_at_its_cost() {
              "steps": [ { "id": "a", "do": "A.", "by": "agent",
                           "proof": { "by": "algorithm", "run": "exit 1" } } ] }"#,
     );
-    let (agent, requests) = agent(|_, _| AgentAnswer {
-        text: "a".to_owned(),
-        cost: Some(0.6),
-    });
+    let (agent, requests) = agent(|_, _| AgentAnswer::new("a".to_owned()).with_cost(0.6));
     let mut person = Scripted::default();
     let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
@@ -413,10 +410,7 @@ fn an_unmeasured_cost_is_told() {
         r#"{ "$schema": "vpf/1.1", "wish": "Cheap", "limits": { "cost": 1 },
              "steps": [ { "id": "a", "do": "A.", "by": "agent", "proof": { "by": "person" } } ] }"#,
     );
-    let (agent, _) = agent(|_, _| AgentAnswer {
-        text: "a".to_owned(),
-        cost: None,
-    });
+    let (agent, _) = agent(|_, _| AgentAnswer::new("a".to_owned()));
     let mut person = Scripted::new(&["yes"]);
     let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
 
@@ -433,10 +427,7 @@ fn records_are_kept_and_the_month_is_kept_to() {
              "steps": [ { "id": "a", "do": "A.", "by": "agent", "proof": { "by": "person" } } ] }"#,
     );
     let run = |folder: &Path, person: &mut Scripted| {
-        let (agent, _) = agent(|_, _| AgentAnswer {
-            text: "a".to_owned(),
-            cost: Some(5.0),
-        });
+        let (agent, _) = agent(|_, _| AgentAnswer::new("a".to_owned()).with_cost(5.0));
         let mut runner = Runner::new(folder, &agent, person);
         runner.keep_records("monthly");
         runner.run(&plan, "")

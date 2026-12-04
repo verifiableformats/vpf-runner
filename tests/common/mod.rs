@@ -99,6 +99,10 @@ pub struct Request {
     pub prompt: String,
     pub agent: Option<String>,
     pub tools: Vec<&'static str>,
+    pub step: String,
+    pub key: String,
+    pub conversation: Option<String>,
+    pub cost_left: Option<f64>,
 }
 
 /// An agent played by a closure, keeping each request it was given. It answers one request at a time.
@@ -120,6 +124,10 @@ pub fn agent(
                 prompt: request.prompt.clone(),
                 agent: request.agent.map(str::to_owned),
                 tools: request.tools.clone(),
+                step: request.step.to_owned(),
+                key: request.key.to_owned(),
+                conversation: request.conversation.map(str::to_owned),
+                cost_left: request.cost_left,
             });
             kept.len() - 1
         };
@@ -129,10 +137,7 @@ pub fn agent(
 }
 
 pub fn said(text: &str) -> AgentAnswer {
-    AgentAnswer {
-        text: text.to_owned(),
-        cost: Some(0.0),
-    }
+    AgentAnswer::new(text).with_cost(0.0)
 }
 
 pub fn no_agent() -> impl Fn(&AgentRequest<'_>) -> Result<AgentAnswer, String> + Sync {

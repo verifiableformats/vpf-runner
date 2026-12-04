@@ -587,10 +587,10 @@ fn an_agent_that_explains_its_choice_is_taken_at_the_choice_on_its_last_line() {
              ] }"#,
     );
     let agent = |_: &vpf_runner::AgentRequest<'_>| {
-        Ok(vpf_runner::AgentAnswer {
-            text: "The design needs the screen, so it is tested on the Mac.\n\n  mac\n".to_owned(),
-            cost: Some(0.0),
-        })
+        Ok(vpf_runner::AgentAnswer::new(
+            "The design needs the screen, so it is tested on the Mac.\n\n  mac\n".to_owned(),
+        )
+        .with_cost(0.0))
     };
     let mut person = Scripted::default();
     let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");

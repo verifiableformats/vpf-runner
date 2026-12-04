@@ -504,3 +504,61 @@ fn a_no_answered_from_elsewhere_sends_work_back_in_either_form() {
         "commit\ncommit\n"
     );
 }
+
+#[test]
+fn a_run_killed_in_the_middle_goes_on_without_asking_its_agent_again() {
+    let folder = tempfile::tempdir().expect("a folder");
+    fs::write(
+        folder.path().join("text.vpf.json"),
+        r#"{ "$schema": "vpf/1.1", "wish": "A short text",
+             "steps": [
+               { "id": "outline", "do": "Outline it.", "by": "agent", "proof": [ { "by": "algorithm", "run": "true" } ] },
+               { "id": "text", "do": "Write it from {{outline}}.", "by": "agent", "proof": [ { "by": "algorithm", "run": "true" } ] }
+             ] }"#,
+    )
+    .expect("a plan");
+    // The text takes long until the file `fast` is there.
+    let agent = r#"echo "$VPF_STEP" >> asked.txt
+                   if [ "$VPF_STEP" = text ] && [ ! -f fast ]; then sleep 20; fi
+                   echo "did $VPF_STEP""#;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vpf-run"))
+        .args(["text.vpf.json", "--agent", agent])
+        .current_dir(folder.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("vpf-run starts");
+    let asked = folder.path().join("asked.txt");
+    let started = std::time::Instant::now();
+    while !fs::read_to_string(&asked)
+        .unwrap_or_default()
+        .contains("text")
+    {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "the text was never asked"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    child.kill().expect("the run is killed");
+    child.wait().expect("the run ended");
+
+    let status = run(folder.path(), &["status"], "");
+    let said = text(&status.stdout);
+    assert!(
+        said.contains("It is running, or it stopped before it ended."),
+        "{said}"
+    );
+
+    fs::write(folder.path().join("fast"), "").expect("fast");
+    let output = run(folder.path(), &["go"], "");
+    let out = text(&output.stdout);
+    assert!(output.status.success(), "{out}\n{}", text(&output.stderr));
+    assert!(out.contains("Done"), "{out}");
+    assert_eq!(
+        fs::read_to_string(&asked).expect("what was asked"),
+        "outline\ntext\ntext\n",
+        "the outline is not asked again, and `go` goes on with the same agent"
+    );
+}

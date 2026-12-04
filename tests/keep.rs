@@ -95,10 +95,8 @@ fn a_resumed_run_asks_no_agent_again_and_keeps_its_cost() {
                { "id": "sent", "do": "Send.", "by": "algorithm", "run": "echo '{{letter}}' >> log" }
              ] }"#,
     );
-    let (first, requests) = agent(|_, _| vpf_runner::AgentAnswer {
-        text: "Dear Ana".to_owned(),
-        cost: Some(0.25),
-    });
+    let (first, requests) =
+        agent(|_, _| vpf_runner::AgentAnswer::new("Dear Ana".to_owned()).with_cost(0.25));
     let mut person = Scripted::default();
     let record = Runner::new(folder.path(), &first, &mut person)
         .detach(true)

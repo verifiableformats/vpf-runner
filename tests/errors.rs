@@ -26,10 +26,7 @@ impl Failing {
 impl vpf_runner::Agent for Failing {
     fn ask(&self, request: &AgentRequest<'_>) -> Result<AgentAnswer, String> {
         if request.prompt.contains("Answer PASS or FAIL") {
-            return Ok(AgentAnswer {
-                text: "PASS".to_owned(),
-                cost: Some(0.0),
-            });
+            return Ok(AgentAnswer::new("PASS".to_owned()).with_cost(0.0));
         }
         if request.prompt.contains("Break.") {
             let mut times = self.times.lock().expect("the count");
@@ -38,10 +35,7 @@ impl vpf_runner::Agent for Failing {
                 return Err("the agent's command ended with the code 2".to_owned());
             }
         }
-        Ok(AgentAnswer {
-            text: "done".to_owned(),
-            cost: Some(0.0),
-        })
+        Ok(AgentAnswer::new("done".to_owned()).with_cost(0.0))
     }
 }
 
