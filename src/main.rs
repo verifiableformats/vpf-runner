@@ -466,6 +466,11 @@ fn status(folder: &Path) -> ExitCode {
                 "  Process {pid} still works for it: `go` waits for it and takes what it gives."
             );
         }
+        for pid in record.stopped_working(folder) {
+            println!(
+                "  Process {pid} stopped without ending: `go` does its work again, asking first if it cannot be undone."
+            );
+        }
     }
     ExitCode::SUCCESS
 }

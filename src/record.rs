@@ -400,15 +400,41 @@ impl Record {
     /// The processes that still work for the run, from a runner that stopped while they worked: the agents and
     /// commands it kept in the folder that have not ended.
     pub fn still_working(&self, folder: &Path) -> Vec<u32> {
+        self.kept_work(folder)
+            .into_iter()
+            .filter_map(|(pid, running)| running.then_some(pid))
+            .collect()
+    }
+
+    /// The processes of agents and commands kept in the folder for the run that stopped without ending, as when the
+    /// computer went down: going on does that work again, asking first when it cannot be undone.
+    pub fn stopped_working(&self, folder: &Path) -> Vec<u32> {
+        self.kept_work(folder)
+            .into_iter()
+            .filter_map(|(pid, running)| (!running).then_some(pid))
+            .collect()
+    }
+
+    /// Each process kept in the folder for the run that has not ended by itself, and whether it still runs.
+    fn kept_work(&self, folder: &Path) -> Vec<(u32, bool)> {
         let Ok(read) = fs::read_dir(runs(folder).join(format!("{}.out", self.id))) else {
             return Vec::new();
         };
-        let mut pids: Vec<u32> = read
+        let mut work: Vec<(u32, bool)> = read
             .filter_map(Result::ok)
-            .filter_map(|entry| crate::command::still_running(&entry.path()))
+            .map(|entry| entry.path())
+            .filter(|dir| crate::command::kept(dir).is_none())
+            .filter_map(|dir| {
+                let pid = fs::read_to_string(dir.join("pid"))
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok()?;
+                Some((pid, crate::command::alive(pid)))
+            })
             .collect();
-        pids.sort_unstable();
-        pids
+        work.sort_unstable();
+        work
     }
 
     /// Where the record is kept in the folder.
