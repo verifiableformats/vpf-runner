@@ -543,6 +543,17 @@ fn a_run_killed_in_the_middle_goes_on_without_asking_its_agent_again() {
     }
     child.kill().expect("the run is killed");
     child.wait().expect("the run ended");
+    // The computer went down: the agent that worked went with it.
+    for out in fs::read_dir(folder.path().join(".vpf/runs")).expect("runs") {
+        let out = out.expect("a run").path();
+        for kept in fs::read_dir(&out).into_iter().flatten() {
+            let pid = fs::read_to_string(kept.expect("kept").path().join("pid")).expect("a pid");
+            Command::new("kill")
+                .args(["-KILL", "--", &format!("-{}", pid.trim())])
+                .status()
+                .expect("the agent is killed");
+        }
+    }
 
     let status = run(folder.path(), &["status"], "");
     let said = text(&status.stdout);
@@ -550,6 +561,7 @@ fn a_run_killed_in_the_middle_goes_on_without_asking_its_agent_again() {
         said.contains("It is running, or it stopped before it ended."),
         "{said}"
     );
+    assert!(!said.contains("still works"), "{said}");
 
     fs::write(folder.path().join("fast"), "").expect("fast");
     let output = run(folder.path(), &["go"], "");
@@ -560,5 +572,66 @@ fn a_run_killed_in_the_middle_goes_on_without_asking_its_agent_again() {
         fs::read_to_string(&asked).expect("what was asked"),
         "outline\ntext\ntext\n",
         "the outline is not asked again, and `go` goes on with the same agent"
+    );
+}
+
+#[test]
+fn a_run_killed_while_its_agent_works_waits_for_that_agent_instead_of_asking_again() {
+    let folder = tempfile::tempdir().expect("a folder");
+    fs::write(
+        folder.path().join("text.vpf.json"),
+        r#"{ "$schema": "vpf/1.1", "wish": "A short text",
+             "steps": [
+               { "id": "outline", "do": "Outline it.", "by": "agent", "proof": [ { "by": "algorithm", "run": "true" } ] },
+               { "id": "text", "do": "Write it from {{outline}}.", "by": "agent",
+                 "proof": [ { "by": "algorithm", "run": "test -f text.md" } ] }
+             ] }"#,
+    )
+    .expect("a plan");
+    // The text takes a while, and is written only at its end.
+    let agent = r#"echo "$VPF_STEP" >> asked.txt
+                   if [ "$VPF_STEP" = text ]; then sleep 2; echo done > text.md; fi
+                   echo 0.5 >> "$VPF_COST_FILE"; echo "did $VPF_STEP""#;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vpf-run"))
+        .args(["text.vpf.json", "--agent", agent])
+        .current_dir(folder.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("vpf-run starts");
+    let asked = folder.path().join("asked.txt");
+    let started = std::time::Instant::now();
+    while !fs::read_to_string(&asked)
+        .unwrap_or_default()
+        .contains("text")
+    {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "the text was never asked"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    child.kill().expect("the run is killed");
+    child.wait().expect("the run ended");
+
+    let status = run(folder.path(), &["status"], "");
+    let said = text(&status.stdout);
+    assert!(said.contains("still works for it"), "{said}");
+
+    let output = run(folder.path(), &["go"], "");
+    let out = text(&output.stdout);
+    assert!(output.status.success(), "{out}\n{}", text(&output.stderr));
+    assert!(out.contains("Done"), "{out}");
+    assert_eq!(
+        fs::read_to_string(&asked).expect("what was asked"),
+        "outline\ntext\n",
+        "the agent still working is waited for, not asked again"
+    );
+    let record = kept(folder.path());
+    assert!(
+        (record["cost"].as_f64().expect("a cost") - 1.0).abs() < 1e-9,
+        "the cost the first agent wrote is counted: {}",
+        record["cost"]
     );
 }

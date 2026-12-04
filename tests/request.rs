@@ -160,3 +160,43 @@ fn an_agent_command_is_told_its_step_key_and_conversation_and_may_give_its_conve
         Some("talk-7")
     );
 }
+
+#[test]
+fn a_run_kept_in_the_folder_gives_each_agent_a_place_to_be_found_again() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let plan = plan(
+        r#"{ "$schema": "vpf/1.1", "wish": "Two notes",
+             "steps": [ { "id": "one", "do": "Write one.", "by": "agent", "proof": [ { "by": "algorithm", "run": "true" } ] },
+                        { "id": "two", "do": "Write two.", "by": "agent", "proof": [ { "by": "algorithm", "run": "true" } ] } ] }"#,
+    );
+    let (agent, requests) = agent(|_, _| said("written"));
+    let mut person = Scripted::default();
+    let record = Runner::new(folder.path(), &agent, &mut person)
+        .keep_records("notes")
+        .run(&plan, "");
+
+    let requests = requests.borrow();
+    let places: Vec<_> = requests
+        .iter()
+        .map(|request| request.keep.clone().expect("a place"))
+        .collect();
+    let runs = folder
+        .path()
+        .join(".vpf")
+        .join("runs")
+        .join(format!("{}.out", record.id));
+    assert!(
+        places.iter().all(|place| place.starts_with(&runs)),
+        "{places:?}"
+    );
+    assert_ne!(places[0], places[1]);
+    assert!(!runs.exists(), "the places go once the run has ended");
+
+    let (agent, requests) = common::agent(|_, _| said("written"));
+    Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
+    assert_eq!(
+        requests.borrow()[0].keep,
+        None,
+        "a run not kept has no place"
+    );
+}

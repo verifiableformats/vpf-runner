@@ -103,6 +103,7 @@ pub struct Request {
     pub key: String,
     pub conversation: Option<String>,
     pub cost_left: Option<f64>,
+    pub keep: Option<std::path::PathBuf>,
 }
 
 /// An agent played by a closure, keeping each request it was given. It answers one request at a time.
@@ -128,6 +129,7 @@ pub fn agent(
                 key: request.key.to_owned(),
                 conversation: request.conversation.map(str::to_owned),
                 cost_left: request.cost_left,
+                keep: request.keep.map(std::path::Path::to_path_buf),
             });
             kept.len() - 1
         };
