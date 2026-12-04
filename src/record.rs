@@ -397,6 +397,20 @@ impl Record {
         })
     }
 
+    /// The processes that still work for the run, from a runner that stopped while they worked: the agents and
+    /// commands it kept in the folder that have not ended.
+    pub fn still_working(&self, folder: &Path) -> Vec<u32> {
+        let Ok(read) = fs::read_dir(runs(folder).join(format!("{}.out", self.id))) else {
+            return Vec::new();
+        };
+        let mut pids: Vec<u32> = read
+            .filter_map(Result::ok)
+            .filter_map(|entry| crate::command::still_running(&entry.path()))
+            .collect();
+        pids.sort_unstable();
+        pids
+    }
+
     /// Where the record is kept in the folder.
     pub fn file(&self, folder: &Path) -> PathBuf {
         runs(folder).join(format!("{}.json", self.id))

@@ -59,11 +59,13 @@ impl Ended {
 pub fn run_kept(
     line: &str,
     folder: &Path,
+    variables: &[(&str, String)],
+    input: &str,
     keep: &Path,
     deadline: Option<Instant>,
 ) -> Result<Ended, TimeOver> {
     if !cfg!(unix) || fs::create_dir_all(keep).is_err() {
-        return run(line, folder, &[], "", deadline);
+        return run(line, folder, variables, input, deadline);
     }
     let path = |name: &str| {
         let path = keep.join(name).display().to_string();
@@ -77,8 +79,46 @@ pub fn run_kept(
         part = path("code.part"),
         code = path("code"),
     );
-    let ended = run(&wrapped, folder, &[], "", deadline)?;
+    let ended = run(&wrapped, folder, variables, input, deadline)?;
     Ok(kept(keep).unwrap_or(ended))
+}
+
+/// How a command run by [`run_kept`] in `keep` ended, waiting for it while it still runs, as a runner that stopped
+/// meanwhile finds it again. Nothing when no command was kept there, or it stopped without ending.
+///
+/// # Errors
+///
+/// When the deadline passes before the command ends.
+pub fn rejoin(keep: &Path, deadline: Option<Instant>) -> Option<Result<Ended, TimeOver>> {
+    loop {
+        if let Some(ended) = kept(keep) {
+            return Some(Ok(ended));
+        }
+        let pid = kept_pid(keep)?;
+        if !alive(pid) {
+            return kept(keep).map(Ok);
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Some(Err(TimeOver));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The process of a command run by [`run_kept`] in `dir` that still runs.
+pub fn still_running(dir: &Path) -> Option<u32> {
+    if kept(dir).is_some() {
+        return None;
+    }
+    kept_pid(dir).filter(|pid| alive(*pid))
+}
+
+fn kept_pid(dir: &Path) -> Option<u32> {
+    fs::read_to_string(dir.join("pid"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// How a command run by [`run_kept`] ended, as it kept it in `dir`, once it has ended.

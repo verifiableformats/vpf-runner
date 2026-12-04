@@ -53,7 +53,9 @@ vpf-run monthly-sales-report.vpf.json --agent "my-agent" --asked "March"
   the files each attempt's work changed and the conversation its agent worked in, and each version of the plan the
   run followed, with who approved it and from which step on.
 - Keeps the record again each time the run is given something, so that a run stopped in the middle, killed or with
-  the computer down, goes on with `vpf-run go` from there, asking no agent again for what it gave.
+  the computer down, goes on with `vpf-run go` from there, asking no agent again for what it gave. An agent command
+  keeps its process, output and end beside the record while it works: when the run stopped and the agent still
+  works, `go` waits for it and takes its answer instead of asking again.
 - Holds nothing while a run waits for a person or a time: it keeps the state of the run and ends, and goes on later
   from where it stands, asking no agent, command or person again for what it was given before. While one step waits,
   the steps that do not wait for it go on.
@@ -72,7 +74,7 @@ the same way when no one answers.
 
 | Command                                         | What it does                                                    |
 | ----------------------------------------------- | --------------------------------------------------------------- |
-| `vpf-run status`                                | Shows the runs that wait, what each waits for, under a key, for whom, and the steps whose time is near. |
+| `vpf-run status`                                | Shows the runs that wait, what each waits for, under a key, for whom, and the steps whose time is near, and the processes that still work for a run that stopped. |
 | `vpf-run answer <run> <key> <answer> --as <who>` | Gives a run the answer it waits for: a text; `yes`, or `no` and what is wrong (with `--back` and the steps, or as `no>steps: what is wrong`, to send it to earlier steps); or an option. A question for named people takes the answer of one of them. |
 | `vpf-run go [<run>]`                            | Goes on with a waiting run, or with all of them, from where each stands, with the agent command the run started with unless another is given. With `--detach`, it waits again for what is still to come. |
 | `vpf-run change <run> <plan> --approved-by <who>` | Has a waiting run follow a new version of its plan, from where it stands. |

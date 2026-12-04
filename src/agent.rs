@@ -61,6 +61,10 @@ pub struct AgentRequest<'a> {
     pub folder: &'a Path,
     /// When the run's time is over, when it has a limit.
     pub deadline: Option<Instant>,
+    /// A folder kept with the run, the same each time this key is asked, where the agent may keep what lets it be
+    /// found again should the run stop while it works: asked again, it may wait for the work still going on and
+    /// give its answer instead of starting over. Only for a run kept in the folder; it goes when the run ends.
+    pub keep: Option<&'a Path>,
 }
 
 /// What an agent answered.
@@ -129,6 +133,10 @@ where
 /// refused work, or nothing), `VPF_COST_LEFT` (what the run may still spend, or nothing), `VPF_COST_FILE`, a file
 /// where it may write what each answer cost, one number per line, and `VPF_CONVERSATION_FILE`, a file where it may
 /// write the id of the conversation it worked in.
+///
+/// For a run kept in the folder, the command's process, output and end are kept in the request's
+/// [`keep`](AgentRequest::keep) folder, and a run that stopped while it worked waits for it and takes its answer
+/// instead of asking again.
 #[derive(Clone, Debug)]
 pub struct CommandAgent {
     line: String,
@@ -143,51 +151,83 @@ impl CommandAgent {
 
 static ASKED: AtomicU64 = AtomicU64::new(0);
 
+impl CommandAgent {
+    /// How the command ended: the one still working or ended from before the run stopped, or a new one.
+    fn ended(
+        &self,
+        request: &AgentRequest<'_>,
+        cost_file: &Path,
+        conversation_file: &Path,
+    ) -> Result<command::Ended, command::TimeOver> {
+        if let Some(ended) = request
+            .keep
+            .and_then(|keep| command::rejoin(keep, request.deadline))
+        {
+            return ended;
+        }
+        let variables = variables(request, cost_file, conversation_file);
+        let (line, folder, input) = (&self.line, request.folder, &request.prompt);
+        if let Some(keep) = request.keep {
+            let _ = fs::remove_dir_all(keep);
+            return command::run_kept(line, folder, &variables, input, keep, request.deadline);
+        }
+        command::run(line, folder, &variables, input, request.deadline)
+    }
+}
+
+/// What the command is told.
+fn variables(
+    request: &AgentRequest<'_>,
+    cost_file: &Path,
+    conversation_file: &Path,
+) -> [(&'static str, String); 11] {
+    [
+        ("VPF_ROLE", request.role.as_str().to_owned()),
+        ("VPF_STEP", request.step.to_owned()),
+        ("VPF_KEY", request.key.to_owned()),
+        (
+            "VPF_CONVERSATION",
+            request.conversation.unwrap_or_default().to_owned(),
+        ),
+        (
+            "VPF_COST_LEFT",
+            request
+                .cost_left
+                .map(|left| left.to_string())
+                .unwrap_or_default(),
+        ),
+        ("VPF_AGENT", request.agent.unwrap_or_default().to_owned()),
+        ("VPF_MODEL", request.model.unwrap_or_default().to_owned()),
+        ("VPF_TOOLS", request.tools.join(",")),
+        ("VPF_FOLDER", request.folder.display().to_string()),
+        ("VPF_COST_FILE", cost_file.display().to_string()),
+        (
+            "VPF_CONVERSATION_FILE",
+            conversation_file.display().to_string(),
+        ),
+    ]
+}
+
 impl Agent for CommandAgent {
     fn ask(&self, request: &AgentRequest<'_>) -> Result<AgentAnswer, String> {
         let asked = ASKED.fetch_add(1, Ordering::Relaxed);
         let file = |kind: &str| {
-            let file =
-                std::env::temp_dir().join(format!("vpf-{kind}-{}-{asked}", std::process::id()));
-            let _ = fs::remove_file(&file);
-            file
+            request.keep.map_or_else(
+                || {
+                    let file = std::env::temp_dir()
+                        .join(format!("vpf-{kind}-{}-{asked}", std::process::id()));
+                    let _ = fs::remove_file(&file);
+                    file
+                },
+                |keep| keep.join(kind),
+            )
         };
         let (cost_file, conversation_file) = (file("cost"), file("conversation"));
-        let variables = [
-            ("VPF_ROLE", request.role.as_str().to_owned()),
-            ("VPF_STEP", request.step.to_owned()),
-            ("VPF_KEY", request.key.to_owned()),
-            (
-                "VPF_CONVERSATION",
-                request.conversation.unwrap_or_default().to_owned(),
-            ),
-            (
-                "VPF_COST_LEFT",
-                request
-                    .cost_left
-                    .map(|left| left.to_string())
-                    .unwrap_or_default(),
-            ),
-            ("VPF_AGENT", request.agent.unwrap_or_default().to_owned()),
-            ("VPF_MODEL", request.model.unwrap_or_default().to_owned()),
-            ("VPF_TOOLS", request.tools.join(",")),
-            ("VPF_FOLDER", request.folder.display().to_string()),
-            ("VPF_COST_FILE", cost_file.display().to_string()),
-            (
-                "VPF_CONVERSATION_FILE",
-                conversation_file.display().to_string(),
-            ),
-        ];
-        let ended = command::run(
-            &self.line,
-            request.folder,
-            &variables,
-            &request.prompt,
-            request.deadline,
-        )
-        .map_err(|command::TimeOver| {
-            "the run's time was over before the agent answered".to_owned()
-        })?;
+        let ended = self
+            .ended(request, &cost_file, &conversation_file)
+            .map_err(|command::TimeOver| {
+                "the run's time was over before the agent answered".to_owned()
+            })?;
         let cost = fs::read_to_string(&cost_file).ok().map(|text| {
             text.lines()
                 .filter_map(|line| line.trim().parse::<f64>().ok())
@@ -197,8 +237,10 @@ impl Agent for CommandAgent {
             .ok()
             .map(|text| text.trim().to_owned())
             .filter(|text| !text.is_empty());
-        let _ = fs::remove_file(&cost_file);
-        let _ = fs::remove_file(&conversation_file);
+        if request.keep.is_none() {
+            let _ = fs::remove_file(&cost_file);
+            let _ = fs::remove_file(&conversation_file);
+        }
         if ended.passed {
             Ok(AgentAnswer {
                 text: ended.out.trim().to_owned(),

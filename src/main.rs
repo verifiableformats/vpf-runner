@@ -461,6 +461,11 @@ fn status(folder: &Path) -> ExitCode {
             record.wish
         );
         println!("{}", self::waiting(record));
+        for pid in record.still_working(folder) {
+            println!(
+                "  Process {pid} still works for it: `go` waits for it and takes what it gives."
+            );
+        }
     }
     ExitCode::SUCCESS
 }

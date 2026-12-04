@@ -534,9 +534,14 @@ impl<'a> Runner<'a> {
                             .cost_limit
                             .filter(|_| !self.unmeasured)
                             .map(|limit| (limit - self.cost).max(0.0));
+                        // An agent of a run kept in the folder keeps its work there, to be found again.
+                        let keep = matches!(job, Job::Agent(_))
+                            .then(|| self.out_dir(&key))
+                            .flatten();
                         let folder = &folder;
                         scope.spawn(move || {
-                            let finished = job.run(&key, agent, folder, deadline, cost_left);
+                            let finished =
+                                job.run(&key, agent, folder, deadline, cost_left, keep.as_deref());
                             let _ = send.send((key, finished));
                         });
                     }
@@ -1465,13 +1470,13 @@ impl<'a> Runner<'a> {
         );
         if self.journal.knows(&begun) && !self.asked.contains(&end) {
             if let Some(dir) = self.out_dir(at).filter(|_| step.by == By::Algorithm) {
-                if let Some(pid) = still_running(&dir) {
+                if let Some(pid) = command::still_running(&dir) {
                     self.tell(&format!(
                         "{header}\nIts work, which cannot be undone, is still running from before the run stopped \
                          (process {pid}): the run waits for it to end."
                     ));
                     self.go_live();
-                    while still_running(&dir).is_some() {
+                    while command::still_running(&dir).is_some() {
                         thread::sleep(Duration::from_millis(200));
                     }
                 }
@@ -2240,6 +2245,7 @@ impl Job {
         folder: &Path,
         deadline: Option<Instant>,
         cost_left: Option<f64>,
+        keep: Option<&Path>,
     ) -> Finished {
         match self {
             Self::Agent(request) => Finished::Agent(agent.ask(&AgentRequest {
@@ -2248,6 +2254,7 @@ impl Job {
                 key,
                 conversation: request.conversation.as_deref(),
                 cost_left,
+                keep,
                 prompt: request.prompt,
                 agent: request.agent.as_deref(),
                 model: request.model.as_deref(),
@@ -2261,7 +2268,7 @@ impl Job {
             Self::Command {
                 line,
                 keep: Some(keep),
-            } => Finished::Command(command::run_kept(&line, folder, &keep, deadline)),
+            } => Finished::Command(command::run_kept(&line, folder, &[], "", &keep, deadline)),
         }
     }
 }
@@ -2302,20 +2309,6 @@ struct Witness<'a> {
     changed: Option<&'a [String]>,
     /// The lines the work removed and added in the text files it changed, as a unified diff.
     changes: &'a str,
-}
-
-/// A proof that passed, in words, for the proofs asked after it.
-/// The process of a command of work that cannot be undone that still runs in `dir`, from before the run stopped.
-fn still_running(dir: &Path) -> Option<u32> {
-    if command::kept(dir).is_some() {
-        return None;
-    }
-    let pid: u32 = fs::read_to_string(dir.join("pid"))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    command::alive(pid).then_some(pid)
 }
 
 /// Why a proof for one path was not asked: the answer it is for, and what was given.
