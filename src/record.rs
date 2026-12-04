@@ -150,6 +150,13 @@ pub struct Attempt {
     /// was not done when the run stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<String>,
+    /// The conversation the agent did the work in, when it said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
+    /// The files added, changed or removed in the folder from when the work began to when it ended, in order,
+    /// when the runner saw both. Work done at the same time by other steps shows here too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<String>,
 }
 
 impl Attempt {
@@ -162,6 +169,8 @@ impl Attempt {
             steps: Vec::new(),
             back: Vec::new(),
             failed: None,
+            conversation: None,
+            changed: Vec::new(),
         }
     }
 }

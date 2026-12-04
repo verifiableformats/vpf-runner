@@ -98,14 +98,19 @@ going goes on to its end.
 The runner reaches agents through one command line, given with `--agent` or `VPF_AGENT_COMMAND`. The command runs in
 the folder with the prompt on its input, and what it writes to its output is the answer. It is told:
 
-| Variable        | What                                                                      |
-| --------------- | ------------------------------------------------------------------------- |
-| `VPF_ROLE`      | `work` (do a step), `fix` (fix what stands in a command's way) or `judge` (prove another agent's work). |
-| `VPF_AGENT`     | The agent the plan names, or empty.                                       |
-| `VPF_MODEL`     | The model the plan names, or empty.                                       |
-| `VPF_TOOLS`     | The only kinds of tools the agent may use, joined by commas.              |
-| `VPF_FOLDER`    | The folder.                                                               |
-| `VPF_COST_FILE` | A file where the command may write what the answer cost, one number per line. |
+| Variable                | What                                                                      |
+| ----------------------- | ------------------------------------------------------------------------- |
+| `VPF_ROLE`              | `work` (do a step), `fix` (fix what stands in a command's way) or `judge` (prove another agent's work). |
+| `VPF_STEP`              | The id of the step it is asked for.                                       |
+| `VPF_KEY`               | Where in the run it is asked: the record keeps its answer under this key. |
+| `VPF_AGENT`             | The agent the plan names, or empty.                                       |
+| `VPF_MODEL`             | The model the plan names, or empty.                                       |
+| `VPF_TOOLS`             | The only kinds of tools the agent may use, joined by commas.              |
+| `VPF_FOLDER`            | The folder.                                                               |
+| `VPF_CONVERSATION`      | When the step's work was refused and is asked again, the conversation it was done in, or empty. |
+| `VPF_COST_LEFT`         | What the run may still spend, when its plan has a cost limit and what it spent is known, or empty. |
+| `VPF_COST_FILE`         | A file where the command may write what the answer cost, one number per line. |
+| `VPF_CONVERSATION_FILE` | A file where the command may write the id of the conversation it worked in. |
 
 The command must give the agent only the tools `VPF_TOOLS` names. An agent that proves gets `read`, and `internet`
 too when its proof names it. The runner also checks what it can: an agent whose tools leave out `write`, and every

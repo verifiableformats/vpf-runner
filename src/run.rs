@@ -506,9 +506,13 @@ impl<'a> Runner<'a> {
                         self.working.insert(key.clone());
                         let send = send.clone();
                         let deadline = self.instant();
+                        let cost_left = self
+                            .cost_limit
+                            .filter(|_| !self.unmeasured)
+                            .map(|limit| (limit - self.cost).max(0.0));
                         let folder = &folder;
                         scope.spawn(move || {
-                            let finished = job.run(agent, folder, deadline);
+                            let finished = job.run(&key, agent, folder, deadline, cost_left);
                             let _ = send.send((key, finished));
                         });
                     }
@@ -1106,7 +1110,7 @@ impl<'a> Runner<'a> {
                 return Ok(Ended::Back { to, points });
             }
             let worker = self.worker(step, values, &at)?;
-            self.snapshot(step, &at);
+            attempt.conversation = self.begin_work(step, &at, &out, attempts);
             let work = match out {
                 Out::Done(answer) => Ok(answer),
                 Out::NotDone => Err(Halt::Failed(NOT_DONE.to_owned())),
@@ -1122,6 +1126,9 @@ impl<'a> Runner<'a> {
                     &mut attempt,
                 ),
             };
+            if work.is_ok() && step.by != By::Plan {
+                attempt.changed = self.changed(&at);
+            }
             let judged = work.and_then(|answer| {
                 let answer = match &step.choices {
                     Some(choices) => chosen(&answer, choices),
@@ -1530,12 +1537,37 @@ impl<'a> Runner<'a> {
         self.agent_named(step, step.agent.as_deref(), values, None, key)
     }
 
-    /// Keeps the folder as it is before an attempt's work begins, to tell its proofs what changed.
-    fn snapshot(&mut self, step: &Step, at: &str) {
+    /// Keeps the folder as it is before an attempt's work begins, to tell its proofs what changed. The conversation
+    /// the step's last refused work went on in, which its agent is told and may go on in.
+    fn begin_work(
+        &mut self,
+        step: &Step,
+        at: &str,
+        out: &Out,
+        attempts: &[Attempt],
+    ) -> Option<String> {
         if step.by != By::Plan && !self.before.contains_key(at) && !self.work_begun(at) {
             self.before
                 .insert(at.to_owned(), folder::snapshot(&self.folder));
         }
+        let fresh = step.by == By::Agent && matches!(out, Out::Fresh);
+        fresh.then(|| last_conversation(attempts)).flatten()
+    }
+
+    /// The files the work of an attempt changed, kept when its work ended, or recalled. Nothing when the run did
+    /// not see its work begin.
+    fn changed(&mut self, at: &str) -> Vec<String> {
+        let key = format!("{at}changed");
+        if let Some((paths, _)) = self.recall(&key) {
+            return paths;
+        }
+        let Some(before) = self.before.get(at) else {
+            return Vec::new();
+        };
+        let paths = folder::changed(before, &folder::snapshot(&self.folder));
+        self.go_live();
+        self.keep(key, &paths);
+        paths
     }
 
     /// Whether the work of an attempt began: an agent, a command or a person was asked for it.
@@ -1741,6 +1773,8 @@ impl<'a> Runner<'a> {
                 let may_write = tools.contains(&"write");
                 let request = Request {
                     role: Role::Work,
+                    step: step.id.clone(),
+                    conversation: attempt.conversation.take(),
                     prompt,
                     agent: worker.map(str::to_owned),
                     model: step.model.clone(),
@@ -1753,8 +1787,9 @@ impl<'a> Runner<'a> {
                     }),
                 };
                 let answer = self.ask(format!("{at}work"), request)?;
-                attempt.answer = Some(answer.clone());
-                Ok(answer)
+                attempt.answer = Some(answer.text.clone());
+                attempt.conversation = answer.conversation;
+                Ok(answer.text)
             }
             By::Person => {
                 let people = self.people(step, step.person.as_ref(), values, at)?;
@@ -1786,6 +1821,8 @@ impl<'a> Runner<'a> {
                     "agent".clone_into(&mut attempt.by);
                     let request = Request {
                         role: Role::Fix,
+                        step: step.id.clone(),
+                        conversation: None,
                         prompt: fix_prompt(plan, step, &line, points),
                         agent: None,
                         model: None,
@@ -1793,7 +1830,7 @@ impl<'a> Runner<'a> {
                         guard: None,
                     };
                     let fixed = self.ask(format!("{at}fix"), request)?;
-                    attempt.answer = Some(fixed);
+                    attempt.answer = Some(fixed.text);
                 }
                 let keep = if step.irreversible() {
                     self.out_dir(at)
@@ -1860,7 +1897,7 @@ impl<'a> Runner<'a> {
 
     /// Asks the agent, or recalls its answer when the run was given it before. With a guard, the agent may not
     /// change the folder, and the run stops with the guard if it does.
-    fn ask(&mut self, key: String, request: Request) -> Result<String, Halt> {
+    fn ask(&mut self, key: String, request: Request) -> Result<AgentAnswer, Halt> {
         let answer: AgentAnswer = self.answered(key, || Job::Agent(request))?;
         if let Some(cost) = answer.cost {
             self.cost += cost;
@@ -1873,7 +1910,7 @@ impl<'a> Runner<'a> {
                 );
             }
         }
-        Ok(answer.text)
+        Ok(answer)
     }
 
     /// Asks one proof of the work: what it found, and the earlier steps its refusal sends the work back to.
@@ -1999,6 +2036,8 @@ impl<'a> Runner<'a> {
         };
         let request = Request {
             role: Role::Judge,
+            step: step.id.clone(),
+            conversation: None,
             prompt: judge_prompt(plan, step, values, &witness, &check, offered),
             agent: judge,
             model: proof.model.clone(),
@@ -2011,7 +2050,7 @@ impl<'a> Runner<'a> {
                 step.id
             )),
         };
-        let said = self.ask(key.clone(), request)?;
+        let said = self.ask(key.clone(), request)?.text;
         let points = verdict(&said);
         let back = points
             .as_deref()
@@ -2097,9 +2136,21 @@ struct Place<'k> {
     started: Timestamp,
 }
 
+/// The conversation the last refused work of a step went on in, which its agent is told and may go on in.
+fn last_conversation(attempts: &[Attempt]) -> Option<String> {
+    attempts
+        .iter()
+        .rev()
+        .find_map(|earlier| earlier.conversation.clone())
+}
+
 /// What an agent is asked, before the runner adds the folder and the time left.
 struct Request {
     role: Role,
+    /// The step it is asked for.
+    step: String,
+    /// The conversation of the step's refused work.
+    conversation: Option<String>,
     prompt: String,
     agent: Option<String>,
     model: Option<String>,
@@ -2141,10 +2192,21 @@ impl Job {
         }
     }
 
-    fn run(self, agent: &dyn Agent, folder: &Path, deadline: Option<Instant>) -> Finished {
+    fn run(
+        self,
+        key: &str,
+        agent: &dyn Agent,
+        folder: &Path,
+        deadline: Option<Instant>,
+        cost_left: Option<f64>,
+    ) -> Finished {
         match self {
             Self::Agent(request) => Finished::Agent(agent.ask(&AgentRequest {
                 role: request.role,
+                step: &request.step,
+                key,
+                conversation: request.conversation.as_deref(),
+                cost_left,
                 prompt: request.prompt,
                 agent: request.agent.as_deref(),
                 model: request.model.as_deref(),
