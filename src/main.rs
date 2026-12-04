@@ -471,6 +471,22 @@ fn reply_of(wait: &Wait, words: &[String], back: Option<&str>) -> Result<Reply, 
         .unwrap_or_default();
     match wait {
         Wait::Answer(_) => Ok(Reply::Text(text)),
+        // `no>commit,tests: what is wrong` names the steps to send the work back to, as `--back` does.
+        Wait::Approval(_) if first.starts_with("no>") => {
+            let rest = &text[3..];
+            let (ids, points) = rest.split_once(':').unwrap_or((rest, ""));
+            let back = ids
+                .split(',')
+                .chain(back.unwrap_or_default().split([',', ' ']))
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .collect();
+            Ok(Reply::No {
+                points: points.trim().to_owned(),
+                back,
+            })
+        }
         Wait::Approval(_) | Wait::Decision(_) => match first.as_str() {
             "y" | "yes" => Ok(Reply::Yes),
             "n" | "no" => Ok(Reply::No {
@@ -483,6 +499,11 @@ fn reply_of(wait: &Wait, words: &[String], back: Option<&str>) -> Result<Reply, 
                     .map(str::to_owned)
                     .collect(),
             }),
+            _ if matches!(wait, Wait::Approval(_)) => Err(
+                "Answer yes, or no and what is wrong; to send the work back, add --back and the steps, or answer \
+                 no>steps: what is wrong."
+                    .to_owned(),
+            ),
             _ => Err("Answer yes, or no and what is wrong.".to_owned()),
         },
         Wait::Choice { options, .. } => text

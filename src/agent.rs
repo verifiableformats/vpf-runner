@@ -138,7 +138,7 @@ impl Agent for CommandAgent {
                 cost,
             })
         } else {
-            Err(format!("the agent command failed: {}", ended.said()))
+            Err(ended.points(&self.line))
         }
     }
 }

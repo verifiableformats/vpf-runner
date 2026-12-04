@@ -8,7 +8,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vpf::Plan;
+use vpf::{Plan, Step};
 
 use crate::journal::Entry;
 use crate::person::Ask;
@@ -88,18 +88,46 @@ pub struct Version {
     pub at: Timestamp,
 }
 
-/// One proof asked, with its result.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// One proof asked, with its result. A skipped proof is kept without `passed`, since it neither passed nor refused.
+#[derive(Clone, Debug, Deserialize)]
 pub struct ProofRecord {
     /// Who proved: `algorithm`, `agent` or `person`.
     pub by: String,
     /// What was asked: the command, the needs, the check or the question, with references filled.
     pub asked: String,
-    /// Whether it passed.
+    /// Whether it passed. `false` for a skipped proof.
+    #[serde(default)]
     pub passed: bool,
     /// The points against the work, when it did not pass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub points: Option<String>,
+    /// Whether it was skipped: it is for another answer of a choice, so it was not asked and did not refuse.
+    #[serde(default)]
+    pub skipped: bool,
+    /// Why it was skipped: the answer it is for, and the answer given.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl Serialize for ProofRecord {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("by", &self.by)?;
+        map.serialize_entry("asked", &self.asked)?;
+        if self.skipped {
+            map.serialize_entry("skipped", &true)?;
+        } else {
+            map.serialize_entry("passed", &self.passed)?;
+        }
+        if let Some(points) = &self.points {
+            map.serialize_entry("points", points)?;
+        }
+        if let Some(reason) = &self.reason {
+            map.serialize_entry("reason", reason)?;
+        }
+        map.end()
+    }
 }
 
 /// One try at a step's work.
@@ -118,6 +146,10 @@ pub struct Attempt {
     /// The earlier steps a refusal sent the work back to, when it named some.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub back: Vec<String>,
+    /// Why the work failed before any proof was asked: its agent ended with an error, or it cannot be undone and
+    /// was not done when the run stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
 }
 
 impl Attempt {
@@ -129,6 +161,7 @@ impl Attempt {
             proofs: Vec::new(),
             steps: Vec::new(),
             back: Vec::new(),
+            failed: None,
         }
     }
 }
@@ -442,6 +475,12 @@ impl Record {
             {
                 return Err(format!(
                     "the step {} has started, so it must keep its id, by and do",
+                    step.id
+                ));
+            }
+            if record.started() && step.irreversible() && !new.is_some_and(Step::irreversible) {
+                return Err(format!(
+                    "the step {} has started and cannot be undone, so it stays so",
                     step.id
                 ));
             }

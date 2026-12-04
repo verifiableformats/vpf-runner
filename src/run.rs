@@ -77,8 +77,8 @@ enum Halt {
     Stop(String),
     /// It waits for what the runner keeps in its list of what is waited for.
     Pause,
-    /// An agent it asked ended with an error, for this reason. The work it was given is refused with it; out of
-    /// such work, the run stops.
+    /// The work it asked for failed, with these points against it: its agent ended with an error, or it cannot be
+    /// undone and was not done when the run stopped. The work is refused with them; out of such work, the run stops.
     Failed(String),
 }
 
@@ -86,7 +86,7 @@ impl Halt {
     /// The halt out of any work: an agent's error stops the run.
     fn out_of_work(self) -> Self {
         match self {
-            Self::Failed(why) => Self::Stop(format!("{AGENT_ERROR}{why}")),
+            Self::Failed(why) => Self::Stop(why),
             other => other,
         }
     }
@@ -94,6 +94,23 @@ impl Halt {
 
 /// How the points against work begin when its agent ended with an error.
 const AGENT_ERROR: &str = "The agent ended with an error: ";
+
+/// The points against work that cannot be undone, when the person says it was not done before the run stopped.
+const NOT_DONE: &str =
+    "The run stopped before this work ended, and the person said it was not done.";
+
+/// Where work that cannot be undone stands as an attempt begins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Out {
+    /// It is to be done, or is being done now.
+    Fresh,
+    /// The run stopped while it was out, and the person said it was done, and what it answered.
+    Done(String),
+    /// The run stopped while it was out, and the person said it was not done.
+    NotDone,
+    /// The person did not start it, and sent the work back to these earlier steps, with these points.
+    Back(Vec<String>, String),
+}
 
 impl From<String> for Halt {
     fn from(reason: String) -> Self {
@@ -194,12 +211,14 @@ pub struct Runner<'a> {
     asked: HashSet<String>,
     /// Why agents and commands that ended could not answer, by key.
     failures: HashMap<String, String>,
-    /// The errors agents ended with, by key: the work they were given is refused with them.
-    errors: HashMap<String, String>,
     /// The soonest time a step waits for, and the step.
     soonest: Option<(Timestamp, String)>,
     /// The folder as it was when each attempt began its work, by the attempt's key, to tell its proofs what changed.
     before: HashMap<String, folder::Snapshot>,
+    /// The record of the run as it started, kept again while work that cannot be undone is out.
+    draft: Option<Record>,
+    /// The work that cannot be undone that is out now: the question a run that stopped meanwhile asks of each.
+    out: Vec<Waiting>,
 }
 
 impl<'a> Runner<'a> {
@@ -230,9 +249,10 @@ impl<'a> Runner<'a> {
             working: HashSet::new(),
             asked: HashSet::new(),
             failures: HashMap::new(),
-            errors: HashMap::new(),
             soonest: None,
             before: HashMap::new(),
+            draft: None,
+            out: Vec::new(),
         }
     }
 
@@ -358,8 +378,27 @@ impl<'a> Runner<'a> {
         self.told_unmeasured = false;
         self.held = Vec::new();
         self.failures = HashMap::new();
-        self.errors = HashMap::new();
         self.asked = HashSet::new();
+
+        let draft = Record {
+            id,
+            plan: self.name.clone(),
+            wish: fill(
+                &plan.wish,
+                &Values::from([("asked".to_owned(), asked.to_owned())]),
+            ),
+            asked: asked.to_owned(),
+            started,
+            ended: started,
+            outcome: Outcome::Waiting(Vec::new()),
+            cost: 0.0,
+            cost_unmeasured: false,
+            steps: Vec::new(),
+            decisions: Vec::new(),
+            versions,
+            journal: Vec::new(),
+        };
+        self.draft = self.name.is_some().then(|| draft.clone());
 
         let spent = match (&self.name, limits.month) {
             (Some(name), Some(_)) if fresh => spent_this_month(&self.folder, name, started),
@@ -379,32 +418,19 @@ impl<'a> Runner<'a> {
         let outcome = match ended {
             Ok(_) => Outcome::Done,
             Err(Halt::Stop(reason)) => Outcome::Stopped(reason),
-            Err(Halt::Failed(why)) => Outcome::Stopped(format!("{AGENT_ERROR}{why}")),
+            Err(Halt::Failed(why)) => Outcome::Stopped(why),
             Err(Halt::Pause) => Outcome::Waiting(std::mem::take(&mut self.waiting)),
         };
-        let record = Record {
-            id,
-            plan: self.name.clone(),
-            wish: fill(
-                &plan.wish,
-                &Values::from([("asked".to_owned(), asked.to_owned())]),
-            ),
-            asked: asked.to_owned(),
-            started,
-            ended: self.clock.now(),
-            outcome,
-            cost: self.cost,
-            cost_unmeasured: self.unmeasured,
-            steps,
-            decisions: std::mem::take(&mut self.decisions),
-            versions,
-            journal: self.journal.entries(),
-        };
+        let journal = self.journal.entries();
+        let record = self.as_it_stands(draft, outcome, steps, journal);
         if let Some(name) = self.name.clone() {
             if let Err(error) = record.keep(&self.folder) {
                 self.person.tell(&format!(
                     "The record of this run could not be kept: {error}"
                 ));
+            } else {
+                // How work that cannot be undone ended is in the record now.
+                let _ = fs::remove_dir_all(runs(&self.folder).join(format!("{}.out", record.id)));
             }
             if let Some(month) = limits.month {
                 let total = spent_this_month(&self.folder, &name, started);
@@ -435,6 +461,8 @@ impl<'a> Runner<'a> {
             // The guard of each agent that may only read and works now, and the folder before they began.
             let mut readers: HashMap<String, String> = HashMap::new();
             let mut before: Option<u64> = None;
+            // Whether work that cannot be undone was out when the run went over it last.
+            let mut was_out = false;
             loop {
                 self.journal = Journal::new(entries.clone(), started);
                 self.cost = 0.0;
@@ -444,11 +472,18 @@ impl<'a> Runner<'a> {
                 self.waiting = Vec::new();
                 self.jobs = Vec::new();
                 self.soonest = None;
+                self.out = Vec::new();
                 let mut steps = Vec::new();
                 let ended = self
                     .steps(plan, asked, &mut steps, "")
                     .map_err(Halt::out_of_work);
                 entries = self.journal.entries();
+                // While work that cannot be undone is out, and once more when it ends, the record is kept, so that
+                // a run that stops meanwhile asks whether it was done instead of doing it again.
+                if was_out || !self.out.is_empty() {
+                    self.keep_while_out(&steps, &entries);
+                }
+                was_out = !self.out.is_empty();
 
                 if !matches!(ended, Err(Halt::Stop(_))) {
                     for (key, job) in std::mem::take(&mut self.jobs) {
@@ -513,6 +548,39 @@ impl<'a> Runner<'a> {
         })
     }
 
+    /// Keeps the record of the run as it stands, waiting for the person to say whether each work that cannot be
+    /// undone and is out was done, should the run stop before it ends.
+    fn keep_while_out(&mut self, steps: &[StepRecord], entries: &[Entry]) {
+        let Some(draft) = self.draft.clone() else {
+            return;
+        };
+        let waiting = Outcome::Waiting(self.out.clone());
+        let record = self.as_it_stands(draft, waiting, steps.to_vec(), entries.to_vec());
+        if let Err(error) = record.keep(&self.folder) {
+            self.person.tell(&format!(
+                "The record of this run could not be kept: {error}"
+            ));
+        }
+    }
+
+    /// The record of the run as it stands now, from its record as it started.
+    fn as_it_stands(
+        &self,
+        mut record: Record,
+        outcome: Outcome,
+        steps: Vec<StepRecord>,
+        journal: Vec<Entry>,
+    ) -> Record {
+        record.ended = self.clock.now();
+        record.outcome = outcome;
+        record.cost = self.cost;
+        record.cost_unmeasured = self.unmeasured;
+        record.steps = steps;
+        record.decisions.clone_from(&self.decisions);
+        record.journal = journal;
+        record
+    }
+
     /// Keeps what an agent or a command gave when it ended: its answer for the journal, the error of an agent, or
     /// why the run stops. An agent that may only read and changed the folder stops the run, whatever it gave.
     fn finish(
@@ -526,9 +594,12 @@ impl<'a> Runner<'a> {
     ) {
         self.working.remove(&key);
         match done {
-            Finished::Agent(Err(why)) => {
-                self.errors.insert(key.clone(), why);
-            }
+            Finished::Agent(Err(error)) => entries.push(Entry {
+                key: key.clone(),
+                at: self.clock.now(),
+                by: None,
+                value: serde_json::to_value(AgentError { error }).unwrap_or_default(),
+            }),
             done => match done.value() {
                 Ok(value) => entries.push(Entry {
                     key: key.clone(),
@@ -905,8 +976,8 @@ impl<'a> Runner<'a> {
         let scope = format!("{}{}/", place.base, step.id);
         let Some(list) = &step.for_each else {
             let header = header(values);
-            // A person's step is its own question, so it is not told twice.
-            if step.by != By::Person {
+            // A person's step is its own question, and so is work that cannot be undone, so it is not told twice.
+            if step.by != By::Person && !step.irreversible() {
                 self.tell(&header);
             }
             let again = progress.again.take();
@@ -949,7 +1020,7 @@ impl<'a> Runner<'a> {
             let mut values = values.clone();
             values.insert("item".to_owned(), item.clone());
             let header = header(&values);
-            if step.by != By::Person {
+            if step.by != By::Person && !step.irreversible() {
                 self.tell(&header);
             }
             // An item done again keeps its earlier attempts.
@@ -1028,28 +1099,29 @@ impl<'a> Runner<'a> {
                 }
             }
             let mut attempt = Attempt::by(by_name(step.by));
-            let worker = match step.by {
-                By::Agent => {
-                    let key = format!("{at}agent");
-                    self.agent_named(step, step.agent.as_deref(), values, None, key)?
-                }
-                _ => None,
-            };
-            if step.by != By::Plan && !self.before.contains_key(&at) && !self.journal.begun(&at) {
-                self.before
-                    .insert(at.clone(), folder::snapshot(&self.folder));
+            let out = self.undone(plan, step, header, values, skipped, &at)?;
+            if let Out::Back(to, points) = out {
+                attempt.back.clone_from(&to);
+                attempts.push(attempt);
+                return Ok(Ended::Back { to, points });
             }
-            let work = self.work(
-                plan,
-                step,
-                header,
-                values,
-                worker.as_deref(),
-                last.as_ref(),
-                fixing.as_deref(),
-                &at,
-                &mut attempt,
-            );
+            let worker = self.worker(step, values, &at)?;
+            self.snapshot(step, &at);
+            let work = match out {
+                Out::Done(answer) => Ok(answer),
+                Out::NotDone => Err(Halt::Failed(NOT_DONE.to_owned())),
+                Out::Fresh | Out::Back(..) => self.work(
+                    plan,
+                    step,
+                    header,
+                    values,
+                    worker.as_deref(),
+                    last.as_ref(),
+                    fixing.as_deref(),
+                    &at,
+                    &mut attempt,
+                ),
+            };
             let judged = work.and_then(|answer| {
                 let answer = match &step.choices {
                     Some(choices) => chosen(&answer, choices),
@@ -1070,7 +1142,9 @@ impl<'a> Runner<'a> {
             let (answer, points) = match judged {
                 Ok(judged) => judged,
                 // The agent's error is the point against this work alone, and the rest of the run goes on.
-                Err(Halt::Failed(why)) => (String::new(), Some(format!("{AGENT_ERROR}{why}"))),
+                Err(Halt::Failed(points)) => {
+                    (String::new(), Some(attempt.failed.insert(points).clone()))
+                }
                 Err(reason) => {
                     attempts.push(attempt);
                     return Err(reason);
@@ -1144,6 +1218,8 @@ impl<'a> Runner<'a> {
                 asked: format!("The answer is one of: {listed}"),
                 passed: false,
                 points: Some(against.clone()),
+                skipped: false,
+                reason: None,
             });
             return Ok(Some(against));
         }
@@ -1155,6 +1231,24 @@ impl<'a> Runner<'a> {
             .map(|proof| format!("The command `{}` ended with 0.", proof.asked))
             .collect();
         for (count, proof) in step.proofs().iter().enumerate() {
+            let other_path = proof.when.as_ref().is_some_and(|when| {
+                when.iter()
+                    .any(|(id, answer)| own.get(id).is_none_or(|given| given != answer))
+            });
+            if other_path {
+                attempt.proofs.push(ProofRecord {
+                    by: prover_name(proof.by).to_owned(),
+                    asked: proof_asked(proof, &own),
+                    passed: false,
+                    points: None,
+                    skipped: true,
+                    reason: proof
+                        .when
+                        .as_ref()
+                        .map(|when| path_words(when, &own, skipped)),
+                });
+                continue;
+            }
             let offered: Vec<String> = proof
                 .back_to
                 .iter()
@@ -1188,6 +1282,267 @@ impl<'a> Runner<'a> {
             }
         }
         Ok(None)
+    }
+
+    /// For work that cannot be undone: the person's yes first, then whether it was done when the run stopped while
+    /// it was out.
+    fn undone(
+        &mut self,
+        plan: &Plan,
+        step: &Step,
+        header: &str,
+        values: &Values,
+        skipped: &HashSet<String>,
+        at: &str,
+    ) -> Result<Out, Halt> {
+        if !step.irreversible() {
+            return Ok(Out::Fresh);
+        }
+        if let Some((to, points)) = self.approve_undone(plan, step, header, values, skipped, at)? {
+            return Ok(Out::Back(to, points));
+        }
+        self.out_before(step, header, values, at)
+    }
+
+    /// Asks the person who asked whether to start work that cannot be undone, telling them what it does with its
+    /// references filled. A no stops the run, unless it sends the work back to earlier steps: then those steps, with
+    /// the points against the work.
+    fn approve_undone(
+        &mut self,
+        plan: &Plan,
+        step: &Step,
+        header: &str,
+        values: &Values,
+        skipped: &HashSet<String>,
+        at: &str,
+    ) -> Result<Option<(Vec<String>, String)>, Halt> {
+        let mut question = header.to_owned();
+        match step.by {
+            By::Algorithm => {
+                let line = fill(step.run.as_deref().unwrap_or_default(), values);
+                let _ = write!(question, "\nIt runs `{line}`.");
+            }
+            By::Plan => {
+                let _ = write!(
+                    question,
+                    "\nIt runs the plan `{}`.",
+                    step.plan.as_deref().unwrap_or_default()
+                );
+            }
+            By::Agent | By::Person => {}
+        }
+        question.push_str("\nIt cannot be undone. Start it?");
+        let offered = if step.for_each.is_some() {
+            Vec::new()
+        } else {
+            let graph = Graph::of(plan);
+            let waits = &graph.all_waits[graph.index[step.id.as_str()]];
+            plan.steps
+                .iter()
+                .enumerate()
+                .filter(|(number, earlier)| {
+                    waits.contains(number)
+                        && !earlier.irreversible()
+                        && !skipped.contains(&earlier.id)
+                })
+                .map(|(_, earlier)| earlier.id.clone())
+                .collect()
+        };
+        let ask = Ask {
+            question: question.clone(),
+            people: Vec::new(),
+            choices: Vec::new(),
+            back_to: offered.clone(),
+        };
+        let (reply, by) = self.reply(format!("{at}start"), &step.id, Wait::Approval(ask))?;
+        let refused = match reply {
+            Reply::No { points, back } => Some((points, back)),
+            _ => None,
+        };
+        self.decisions.push(Decision {
+            step: step.id.clone(),
+            asked: question,
+            answer: if refused.is_some() { "no" } else { "yes" }.to_owned(),
+            by,
+        });
+        let Some((points, back)) = refused else {
+            return Ok(None);
+        };
+        let back: Vec<String> = back.into_iter().filter(|id| offered.contains(id)).collect();
+        if back.is_empty() {
+            let why = if points.trim().is_empty() {
+                String::new()
+            } else {
+                format!(": {}", points.trim())
+            };
+            return Err(format!(
+                "the person did not start the step {}, which cannot be undone{why}",
+                step.id
+            )
+            .into());
+        }
+        let points = if points.trim().is_empty() {
+            "The person said no.".to_owned()
+        } else {
+            points
+        };
+        self.tell(&format!("Refused: {points}"));
+        Ok(Some((back, points)))
+    }
+
+    /// Where work that cannot be undone stands as an attempt begins. Work by an agent or a command that began
+    /// before the run stopped, with no end kept, is not done again on its own: a command still running is waited
+    /// for, and one that ended is taken as it ended; otherwise the person says whether it was done, and what it
+    /// answered. Work that is out is listed, so that the record kept meanwhile asks the same.
+    fn out_before(
+        &mut self,
+        step: &Step,
+        header: &str,
+        values: &Values,
+        at: &str,
+    ) -> Result<Out, Halt> {
+        let end = match step.by {
+            By::Agent => "work",
+            By::Algorithm => "run",
+            By::Person | By::Plan => return Ok(Out::Fresh),
+        };
+        let (begun, end) = (format!("{at}begun"), format!("{at}{end}"));
+        if self.journal.knows(&end) {
+            return Ok(Out::Fresh);
+        }
+        let key = format!("{at}done");
+        let question = format!(
+            "{header}\nThis work cannot be undone. It began before the run stopped, and how it ended was not kept: \
+             was it done? Yes goes on to its proofs; no does it again."
+        );
+        if self.journal.knows(&begun) && !self.asked.contains(&end) {
+            if let Some(dir) = self.out_dir(at).filter(|_| step.by == By::Algorithm) {
+                if let Some(pid) = still_running(&dir) {
+                    self.tell(&format!(
+                        "{header}\nIts work, which cannot be undone, is still running from before the run stopped \
+                         (process {pid}): the run waits for it to end."
+                    ));
+                    self.go_live();
+                    while still_running(&dir).is_some() {
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                }
+                if let Some(ended) = command::kept(&dir) {
+                    self.go_live();
+                    self.keep(end, &ended);
+                    return Ok(Out::Fresh);
+                }
+            }
+            // Its commands that prove it, when they need not its answer, may tell that it was done.
+            match self.proven_done(step, values, at)? {
+                Ok(()) => {}
+                Err(found) => {
+                    let question = match found {
+                        Some(points) => format!(
+                            "{question}\nIts proof by a command found: {}",
+                            points.trim()
+                        ),
+                        None => question,
+                    };
+                    if !self.decide(key, &step.id, question)? {
+                        return Ok(Out::NotDone);
+                    }
+                }
+            }
+            let ask = Ask {
+                question: format!(
+                    "{header}\nWhat did it answer? Leave it empty when it does not matter."
+                ),
+                ..Ask::default()
+            };
+            let (answer, _) = self.text(format!("{at}said"), &step.id, ask)?;
+            return Ok(Out::Done(answer.trim().to_owned()));
+        }
+        if !self.journal.knows(&begun) {
+            self.go_live();
+            self.keep(begun, &true);
+        }
+        self.out.push(Waiting {
+            step: step.id.clone(),
+            key,
+            wait: Wait::Decision(question),
+        });
+        Ok(Out::Fresh)
+    }
+
+    /// Whether the proofs of a step by commands and needs, those that do not name its own answer and are for every
+    /// path, all pass now: then its work, whose end was lost, was done. Otherwise what the first that refused found,
+    /// or nothing when it has none.
+    fn proven_done(
+        &mut self,
+        step: &Step,
+        values: &Values,
+        at: &str,
+    ) -> Result<Result<(), Option<String>>, Halt> {
+        let mut marked = values.clone();
+        marked.insert(step.id.clone(), "\0".to_owned());
+        let proofs: Vec<&Proof> = step
+            .proofs()
+            .iter()
+            .filter(|proof| proof.by == Prover::Algorithm && proof.when.is_none())
+            .filter(|proof| {
+                !fill(&serde_json::to_string(proof).unwrap_or_default(), &marked).contains('\0')
+            })
+            .collect();
+        if proofs.is_empty() {
+            return Ok(Err(None));
+        }
+        for (count, proof) in proofs.into_iter().enumerate() {
+            let key = format!("{at}check{count}");
+            let points = match &proof.run {
+                Some(run) => {
+                    let line = fill(run, values);
+                    let ended = self.command(key, &line)?;
+                    (!ended.passed).then(|| ended.points(&line))
+                }
+                None => self.needs(key, proof, values).1,
+            };
+            if points.is_some() {
+                return Ok(Err(points));
+            }
+        }
+        self.tell("Its proofs by commands pass now, so it was done.");
+        Ok(Ok(()))
+    }
+
+    /// Where the command of work that cannot be undone at `at` writes its process, its output and how it ended, so
+    /// that a run that stopped meanwhile finds them: only for a run whose record is kept.
+    fn out_dir(&self, at: &str) -> Option<PathBuf> {
+        let draft = self.draft.as_ref()?;
+        Some(
+            runs(&self.folder)
+                .join(format!("{}.out", draft.id))
+                .join(stamp(at)),
+        )
+    }
+
+    /// The agent that does an attempt of a step by an agent.
+    fn worker(&mut self, step: &Step, values: &Values, at: &str) -> Result<Option<String>, Halt> {
+        if step.by != By::Agent {
+            return Ok(None);
+        }
+        let key = format!("{at}agent");
+        self.agent_named(step, step.agent.as_deref(), values, None, key)
+    }
+
+    /// Keeps the folder as it is before an attempt's work begins, to tell its proofs what changed.
+    fn snapshot(&mut self, step: &Step, at: &str) {
+        if step.by != By::Plan && !self.before.contains_key(at) && !self.work_begun(at) {
+            self.before
+                .insert(at.to_owned(), folder::snapshot(&self.folder));
+        }
+    }
+
+    /// Whether the work of an attempt began: an agent, a command or a person was asked for it.
+    fn work_begun(&self, at: &str) -> bool {
+        ["work", "fix", "run", "answer"]
+            .iter()
+            .any(|end| self.journal.knows(&format!("{at}{end}")))
     }
 
     /// Asks the person a yes or no question about a step, and keeps what they decided.
@@ -1440,12 +1795,22 @@ impl<'a> Runner<'a> {
                     let fixed = self.ask(format!("{at}fix"), request)?;
                     attempt.answer = Some(fixed);
                 }
-                let ended = self.command(format!("{at}run"), &line)?;
+                let keep = if step.irreversible() {
+                    self.out_dir(at)
+                } else {
+                    None
+                };
+                let ended: command::Ended = self.answered(format!("{at}run"), || Job::Command {
+                    line: line.clone(),
+                    keep,
+                })?;
                 attempt.proofs.push(ProofRecord {
                     by: "algorithm".to_owned(),
                     points: (!ended.passed).then(|| ended.points(&line)),
                     asked: line,
                     passed: ended.passed,
+                    skipped: false,
+                    reason: None,
                 });
                 if fixing.is_none() {
                     attempt.answer = Some(ended.out.trim().to_owned());
@@ -1459,6 +1824,7 @@ impl<'a> Runner<'a> {
     fn command(&mut self, key: String, line: &str) -> Result<command::Ended, Halt> {
         self.answered(key, || Job::Command {
             line: line.to_owned(),
+            keep: None,
         })
     }
 
@@ -1472,8 +1838,8 @@ impl<'a> Runner<'a> {
         if let Some(why) = self.failures.get(&key) {
             return Err(Halt::Stop(why.clone()));
         }
-        if let Some(why) = self.errors.get(&key) {
-            return Err(Halt::Failed(why.clone()));
+        if let Some((AgentError { error }, _)) = self.recall(&key) {
+            return Err(Halt::Failed(format!("{AGENT_ERROR}{error}")));
         }
         if let Some((answer, _)) = self.recall(&key) {
             return Ok(answer);
@@ -1531,6 +1897,8 @@ impl<'a> Runner<'a> {
             asked,
             passed: points.is_none(),
             points,
+            skipped: false,
+            reason: None,
         };
         match proof.by {
             Prover::Algorithm => {
@@ -1743,7 +2111,19 @@ struct Request {
 /// An agent or a command a step asks, to work while the run goes on.
 enum Job {
     Agent(Request),
-    Command { line: String },
+    /// A command line, and where it keeps its process, its output and how it ended, for work that cannot be
+    /// undone.
+    Command {
+        line: String,
+        keep: Option<PathBuf>,
+    },
+}
+
+/// The error an agent ended with, as the journal keeps it: the work it was given is refused with it.
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentError {
+    error: String,
 }
 
 /// What an agent or a command gave when it ended.
@@ -1772,9 +2152,13 @@ impl Job {
                 folder,
                 deadline,
             })),
-            Self::Command { line } => {
+            Self::Command { line, keep: None } => {
                 Finished::Command(command::run(&line, folder, &[], "", deadline))
             }
+            Self::Command {
+                line,
+                keep: Some(keep),
+            } => Finished::Command(command::run_kept(&line, folder, &keep, deadline)),
         }
     }
 }
@@ -1818,6 +2202,55 @@ struct Witness<'a> {
 }
 
 /// A proof that passed, in words, for the proofs asked after it.
+/// The process of a command of work that cannot be undone that still runs in `dir`, from before the run stopped.
+fn still_running(dir: &Path) -> Option<u32> {
+    if command::kept(dir).is_some() {
+        return None;
+    }
+    let pid: u32 = fs::read_to_string(dir.join("pid"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    command::alive(pid).then_some(pid)
+}
+
+/// Why a proof for one path was not asked: the answer it is for, and what was given.
+fn path_words(
+    when: &std::collections::BTreeMap<String, String>,
+    values: &Values,
+    skipped: &HashSet<String>,
+) -> String {
+    when.iter()
+        .map(|(id, answer)| {
+            let given = if skipped.contains(id) {
+                "it was skipped".to_owned()
+            } else {
+                format!(
+                    "it answered “{}”",
+                    values.get(id).map_or("", String::as_str)
+                )
+            };
+            format!("Only when {id} answers “{answer}”; {given}.")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// What a proof asks, with references filled, for the record of a proof that was not asked.
+fn proof_asked(proof: &Proof, values: &Values) -> String {
+    let text = match proof.by {
+        Prover::Algorithm => proof.run.as_deref(),
+        Prover::Agent => proof.check.as_deref(),
+        Prover::Person => proof.ask.as_deref(),
+    };
+    match text {
+        Some(text) => fill(text, values),
+        None if proof.by == Prover::Algorithm => "Its needs".to_owned(),
+        None => "Whether the work is good".to_owned(),
+    }
+}
+
 fn passed_words(proof: &Proof, asked: &str) -> String {
     match proof.by {
         Prover::Algorithm if proof.run.is_some() => format!("The command `{asked}` ended with 0."),

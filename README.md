@@ -27,13 +27,21 @@ vpf-run monthly-sales-report.vpf.json --agent "my-agent" --asked "March"
   as `{{asked}}`; the step's answer is the answer of that plan's last step. When `asked` holds named values, the
   references in every text inside them are filled, the other plan gets them as a JSON object in `{{asked}}`, and
   each one as `{{asked.name}}`.
-- Asks the proofs of a step in order. The first that refuses sends the work back to who made it, with the points
+- Asks the proofs of a step in order, leaving out a proof whose `when` names another answer than the one given: it
+  is kept as skipped, with the answer it is for and the one given, not asked, and does not refuse. The first that refuses sends the work back to who made it, with the points
   against it, and every proof is asked again from the first. A proof with `back_to` may send it back to earlier
   steps instead: the person picks them, an agent names them on a line `Back to:`, and a command writes their ids
   first, one per line. Those steps are done again with the points, then the steps between, then the refused step.
+- Asks the person before work that cannot be undone (`irreversible`) starts, telling them what the step does with
+  its references filled, such as its command. A no stops the run, unless it says what is wrong and sends the work
+  back to steps it waits for. It asks before each item and each new attempt. While such work is out, the run's record
+  is kept, and the command's process, output and end are kept beside it: a run that stopped meanwhile waits for the
+  command if it still runs and takes it as it ended. When that is not known, the step's proofs by commands that do not
+  need its answer tell whether it was done; otherwise the person says. Once done, the person gives what it answered;
+  not done, it is done again in a new attempt.
 - After `limits.repeats` refused attempts (3 when absent), asks the person whether to go on.
-- Refuses only the work of an agent that ends with an error, with the error as the points against it, and goes on
-  with the rest of the run; that work is done again like any refused work.
+- Refuses only the work of an agent that ends with an error, with the error as the points against it, kept in the
+  attempt as `failed`, and goes on with the rest of the run; that work is done again like any refused work.
 - When a step passes its `deadline`, asks the person whether to wait until a later one, go on without the step, or
   stop.
 - Runs an algorithm's command in the folder. With `on_fail: "agent"`, a failed command goes to an agent, and then
@@ -62,7 +70,7 @@ the same way when no one answers.
 | Command                                         | What it does                                                    |
 | ----------------------------------------------- | --------------------------------------------------------------- |
 | `vpf-run status`                                | Shows the runs that wait, what each waits for, under a key, for whom, and the steps whose time is near. |
-| `vpf-run answer <run> <key> <answer> --as <who>` | Gives a run the answer it waits for: a text; `yes`, or `no` and what is wrong (with `--back` to send it to earlier steps); or an option. A question for named people takes the answer of one of them. |
+| `vpf-run answer <run> <key> <answer> --as <who>` | Gives a run the answer it waits for: a text; `yes`, or `no` and what is wrong (with `--back` and the steps, or as `no>steps: what is wrong`, to send it to earlier steps); or an option. A question for named people takes the answer of one of them. |
 | `vpf-run go [<run>]`                            | Goes on with a waiting run, or with all of them, from where each stands, with the agent command the run started with unless another is given. With `--detach`, it waits again for what is still to come. |
 | `vpf-run change <run> <plan> --approved-by <who>` | Has a waiting run follow a new version of its plan, from where it stands. |
 

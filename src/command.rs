@@ -1,5 +1,6 @@
 //! A command line, run in the folder until it ends or the run's time is over.
 
+use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -47,6 +48,64 @@ impl Ended {
             None => format!("The command `{line}` was stopped and wrote nothing."),
         }
     }
+}
+
+/// Runs a command line in a folder as [`run`] does, keeping in `keep` its process, its output and how it ended, so
+/// that what it did is known even when the runner stops while it works. Where that cannot be done, as [`run`].
+///
+/// # Errors
+///
+/// When the deadline passes before the command ends.
+pub fn run_kept(
+    line: &str,
+    folder: &Path,
+    keep: &Path,
+    deadline: Option<Instant>,
+) -> Result<Ended, TimeOver> {
+    if !cfg!(unix) || fs::create_dir_all(keep).is_err() {
+        return run(line, folder, &[], "", deadline);
+    }
+    let path = |name: &str| {
+        let path = keep.join(name).display().to_string();
+        format!("'{}'", path.replace('\'', "'\\''"))
+    };
+    let wrapped = format!(
+        "echo $$ > {pid}; ( {line}\n ) > {out} 2> {err}; echo $? > {part} && mv {part} {code}",
+        pid = path("pid"),
+        out = path("out"),
+        err = path("err"),
+        part = path("code.part"),
+        code = path("code"),
+    );
+    let ended = run(&wrapped, folder, &[], "", deadline)?;
+    Ok(kept(keep).unwrap_or(ended))
+}
+
+/// How a command run by [`run_kept`] ended, as it kept it in `dir`, once it has ended.
+pub fn kept(dir: &Path) -> Option<Ended> {
+    let code: i32 = fs::read_to_string(dir.join("code"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap_or_default();
+    Some(Ended {
+        passed: code == 0,
+        out: read("out"),
+        err: read("err"),
+        code: Some(code),
+    })
+}
+
+/// Whether a process with this id runs.
+pub fn alive(pid: u32) -> bool {
+    cfg!(unix)
+        && Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
 }
 
 /// The run's time was over before the command ended.
