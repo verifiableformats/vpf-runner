@@ -20,10 +20,13 @@ vpf-run monthly-sales-report.vpf.json --agent "my-agent" --asked "March"
 - Takes the path a choice gives: an answer must be one of the step's `choices`, and a step whose `when` names another
   answer is skipped.
 - Does a step with `for_each` once for each item of the answer it names, each proven and done again on its own, and
-  answers with the JSON list of their answers. Asks the person before more than 200 items.
+  answers with the JSON list of their answers. Asks the person before more than 200 items. The items are done at the
+  same time, unless the step says `one_by_one`: then each item is proven before the next starts.
 - Gives a person's step, and a person's proof, to the people it names, filling references such as `{{item}}`.
 - Runs a plan's step as the plan it names, in the same folder, giving it the step's `asked` (its `do` when absent)
-  as `{{asked}}`; the step's answer is the answer of that plan's last step.
+  as `{{asked}}`; the step's answer is the answer of that plan's last step. When `asked` holds named values, the
+  references in every text inside them are filled, the other plan gets them as a JSON object in `{{asked}}`, and
+  each one as `{{asked.name}}`.
 - Asks the proofs of a step in order. The first that refuses sends the work back to who made it, with the points
   against it, and every proof is asked again from the first. A proof with `back_to` may send it back to earlier
   steps instead: the person picks them, an agent names them on a line `Back to:`, and a command writes their ids

@@ -943,7 +943,8 @@ impl<'a> Runner<'a> {
                     answers.push(serde_json::Value::String(answer));
                 }
                 Ok(Ended::LeftOut | Ended::Back { .. }) => return Ok(Ended::LeftOut),
-                // The other items go on while one waits.
+                // Items one by one wait for the one before; the others go on while one waits.
+                Err(Halt::Pause) if step.one_by_one() => return Err(Halt::Pause),
                 Err(Halt::Pause) => paused = true,
                 Err(halt) => return Err(halt),
             }
@@ -1660,7 +1661,17 @@ impl<'a> Runner<'a> {
             return Err(format!("the plan {name} has problems: {}", problems.join("; ")).into());
         };
         self.stack.push(name);
-        let asked = fill(step.asked.as_deref().unwrap_or(&step.what), values);
+        let asked = match &step.asked {
+            None => fill(&step.what, values),
+            Some(vpf::Asked::Text(text)) => fill(text, values),
+            Some(vpf::Asked::Fields(fields)) => serde_json::Value::Object(
+                fields
+                    .iter()
+                    .map(|(name, value)| (name.clone(), fill_json(value, values)))
+                    .collect(),
+            )
+            .to_string(),
+        };
         attempt.steps.clear();
         let ended = self.steps(&other, &asked, &mut attempt.steps, at);
         self.stack.pop();
@@ -1966,6 +1977,24 @@ fn named_in_points(points: &str, offered: &[String]) -> Vec<String> {
         }
     }
     back
+}
+
+/// A JSON value with the references in every text inside it filled.
+fn fill_json(value: &serde_json::Value, values: &Values) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => Value::String(fill(text, values)),
+        Value::Array(list) => {
+            Value::Array(list.iter().map(|value| fill_json(value, values)).collect())
+        }
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(name, value)| (name.clone(), fill_json(value, values)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 fn fill_need(need: &vpf::Need, values: &Values) -> vpf::Need {
