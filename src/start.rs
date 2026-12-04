@@ -3,11 +3,36 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use jiff::Zoned;
 use jiff::civil::{Date, Time, Weekday};
-use vpf::Day;
+use jiff::{Timestamp, Zoned};
+use vpf::{Day, Plan};
 
 use crate::folder;
+
+/// The dates between which runs start: none before `from`, none after `until`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Window {
+    /// No run starts before it.
+    pub from: Option<Timestamp>,
+    /// No run starts after it.
+    pub until: Option<Timestamp>,
+}
+
+impl Window {
+    /// The dates a plan's start names. A checked plan writes them as dates and times with their offset.
+    pub fn of(plan: &Plan) -> Self {
+        let read = |text: Option<&str>| text.and_then(|text| text.trim().parse::<Timestamp>().ok());
+        Self {
+            from: read(plan.runs_from()),
+            until: read(plan.runs_until()),
+        }
+    }
+
+    /// Whether a run that would start at `at` is too late.
+    pub fn over(&self, at: Timestamp) -> bool {
+        self.until.is_some_and(|until| at > until)
+    }
+}
 
 fn weekday(day: Day) -> Weekday {
     match day {

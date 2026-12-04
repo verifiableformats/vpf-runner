@@ -76,6 +76,10 @@ from the computer's own scheduler, so no process is held between steps.
 
 `--runs N` stops a waiting plan after N runs.
 
+With `start.from`, a run asked for or requested before that date does not start, and a schedule, `every` or
+`files` waits for it. With `start.until`, no run starts after that date: `vpf-run` says so and stops. A run already
+going goes on to its end.
+
 ## Agents
 
 The runner reaches agents through one command line, given with `--agent` or `VPF_AGENT_COMMAND`. The command runs in

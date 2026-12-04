@@ -11,7 +11,7 @@ use clap::{Args, Parser, Subcommand};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, Zoned};
 use vpf::{By, Plan, Prover, Start};
-use vpf_runner::start::{Snapshot, next_schedule};
+use vpf_runner::start::{Snapshot, Window, next_schedule};
 use vpf_runner::{
     CommandAgent, Moment, Outcome, Person, Record, Reply, Runner, Terminal, Wait,
     names_asked as names_asked_in,
@@ -224,21 +224,54 @@ fn load(file: &Path) -> Result<Plan, ExitCode> {
     Err(ExitCode::from(1))
 }
 
-/// Starts runs as the plan's start says. How the last run ended, as an exit code.
+/// The exit code when no run may start: before the plan's `from` or after its `until`.
+const CLOSED: u8 = 1;
+
+/// Starts runs as the plan's start says, none before its `from` and none after its `until`. How the last run
+/// ended, as an exit code.
 fn serve(
-    start: Start,
+    plan: &Plan,
     most: u32,
     poll: Duration,
     folder: &Path,
     person: &mut dyn Person,
     run_once: &mut dyn FnMut(&mut dyn Person) -> u8,
 ) -> u8 {
-    let mut done = 0;
+    let window = Window::of(plan);
+    let closed = |person: &mut dyn Person, at: Timestamp| {
+        let over = window.over(at);
+        if over {
+            person.tell(&format!(
+                "No run starts after {}.",
+                plan.runs_until().unwrap_or_default()
+            ));
+        }
+        over
+    };
+    if closed(person, Timestamp::now()) {
+        return CLOSED;
+    }
+    let start = plan.start();
+    if let Some(from) = window.from.filter(|from| Timestamp::now() < *from) {
+        if matches!(start, Start::Asked | Start::Request) {
+            person.tell(&format!(
+                "No run starts before {}.",
+                plan.runs_from().unwrap_or_default()
+            ));
+            return CLOSED;
+        }
+        wait_until(person, &from.to_zoned(TimeZone::system()));
+    }
+    let mut done = CLOSED;
     match start {
         Start::Asked | Start::Request => done = run_once(person),
         Start::Schedule { days, dates, time } => {
             for _ in 0..most {
-                wait_until(person, &next_schedule(&days, &dates, &time, &Zoned::now()));
+                let next = next_schedule(&days, &dates, &time, &Zoned::now());
+                if closed(person, next.timestamp()) {
+                    break;
+                }
+                wait_until(person, &next);
                 done = run_once(person);
             }
         }
@@ -247,6 +280,9 @@ fn serve(
                 if count > 0 {
                     person.tell(&format!("Waiting {minutes} minutes."));
                     thread::sleep(Duration::from_secs(u64::from(minutes) * 60));
+                }
+                if closed(person, Timestamp::now()) {
+                    break;
                 }
                 done = run_once(person);
             }
@@ -257,6 +293,9 @@ fn serve(
                 let before = Snapshot::take(folder, &paths);
                 while Snapshot::take(folder, &paths) == before {
                     thread::sleep(poll);
+                }
+                if closed(person, Timestamp::now()) {
+                    break;
                 }
                 done = run_once(person);
             }
@@ -727,7 +766,7 @@ fn start(cli: &Cli) -> ExitCode {
     let poll = Duration::from_millis(cli.poll_ms.max(10));
     let most = cli.runs.unwrap_or(u32::MAX);
     ExitCode::from(serve(
-        start.clone(),
+        &plan,
         most,
         poll,
         &folder,
