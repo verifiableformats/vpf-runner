@@ -435,3 +435,72 @@ fn a_repeating_plan_stops_starting_runs_at_its_until() {
     assert!(out.contains("No run starts after"), "{out}");
     assert!(!folder.path().join("counted.txt").exists(), "{out}");
 }
+
+#[test]
+fn an_agent_command_that_fails_is_named_once_in_the_points() {
+    let folder = tempfile::tempdir().expect("a folder");
+    fs::write(
+        folder.path().join("broken.vpf.json"),
+        r#"{ "$schema": "vpf/1.1", "wish": "Broken", "limits": { "repeats": 1 },
+             "steps": [ { "id": "work", "do": "Work.", "by": "agent",
+                          "proof": { "by": "algorithm", "run": "true" } } ] }"#,
+    )
+    .expect("a plan");
+    let output = run(
+        folder.path(),
+        &[
+            "broken.vpf.json",
+            "--agent",
+            "echo always broken >&2; exit 1",
+        ],
+        "no\n",
+    );
+    let out = text(&output.stdout);
+
+    assert!(
+        out.contains("The agent ended with an error: always broken"),
+        "{out}"
+    );
+    assert!(!out.contains("agent command failed"), "{out}");
+}
+
+#[test]
+fn a_no_answered_from_elsewhere_sends_work_back_in_either_form() {
+    let folder = tempfile::tempdir().expect("a folder");
+    fs::write(
+        folder.path().join("push.vpf.json"),
+        r#"{ "$schema": "vpf/1.1", "wish": "Push",
+             "steps": [
+               { "id": "commit", "do": "Commit.", "by": "algorithm", "run": "echo commit >> log" },
+               { "id": "push", "do": "Push.", "by": "algorithm", "run": "echo push >> log", "irreversible": true }
+             ] }"#,
+    )
+    .expect("a plan");
+    run(folder.path(), &["--detach", "push.vpf.json"], "");
+    let record = kept(folder.path());
+    let id = record["id"].as_str().expect("an id").to_owned();
+    let key = record["waiting"][0]["key"]
+        .as_str()
+        .expect("a key")
+        .to_owned();
+
+    let refused = run(folder.path(), &["answer", &id, &key, "maybe"], "");
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        text(&refused.stdout).contains("--back"),
+        "{}",
+        text(&refused.stdout)
+    );
+    let answered = run(
+        folder.path(),
+        &["answer", &id, &key, "no>commit: the message is wrong"],
+        "",
+    );
+    assert!(answered.status.success(), "{}", text(&answered.stdout));
+    run(folder.path(), &["go", "--detach"], "");
+
+    assert_eq!(
+        fs::read_to_string(folder.path().join("log")).expect("the log"),
+        "commit\ncommit\n"
+    );
+}

@@ -89,3 +89,36 @@ fn an_agent_that_keeps_failing_asks_the_person_while_the_other_steps_go_on() {
         person.all()
     );
 }
+
+#[test]
+fn each_agent_error_is_kept_and_told_once() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let plan = plan(&TWO.replace(
+        r#""wish": "Two pieces","#,
+        r#""wish": "Two pieces", "limits": { "repeats": 2 },"#,
+    ));
+    let (agent, mut person) = (Failing::new(3), Scripted::new(&["yes"]));
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
+
+    assert_eq!(record.outcome, Outcome::Done, "{}", person.all());
+    let attempts = &record.steps[0].attempts;
+    assert_eq!(attempts.len(), 4);
+    let failed: Vec<_> = attempts
+        .iter()
+        .filter_map(|attempt| attempt.failed.as_deref())
+        .collect();
+    assert_eq!(
+        failed,
+        ["The agent ended with an error: the agent's command ended with the code 2"; 3]
+    );
+    assert_eq!(
+        person
+            .all()
+            .matches("Refused: The agent ended with an error")
+            .count(),
+        3,
+        "{}",
+        person.all()
+    );
+    assert!(person.all().contains("refused 2 times"), "{}", person.all());
+}
