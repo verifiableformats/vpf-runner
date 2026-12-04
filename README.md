@@ -5,7 +5,7 @@ plan of VPF 1.1 in a folder, step by step: each step is done by an agent, an alg
 a step starts only when every step it waits for has passed its proofs.
 
 ```sh
-cargo install --git https://github.com/verifiableplanformat/runner
+cargo install vpf-runner
 vpf-run monthly-sales-report.vpf.json --agent "my-agent" --asked "March"
 ```
 
@@ -133,10 +133,22 @@ Without an answer, the run waits for one.
 
 ## Library
 
-The crate `vpf-runner` holds the same runner as a library: `Runner` runs a plan with any `Agent` and any `Person`. An
-`Agent` may be asked from several threads at once, so it is `Sync`. A
-run that waits ends as `Outcome::Waiting`; `Record::reply` gives it answers, `Record::change` a new version of its plan,
-and `Runner::resume` goes on with it.
+The crate `vpf-runner` holds the same runner as a library: `Runner` runs a plan with any `Agent` and any `Person`. A
+program that runs plans by the library alone leaves the command out, and with it `clap`:
+
+```toml
+[dependencies]
+vpf-runner = { version = "0.4", default-features = false }
+```
+
+- An `Agent` may be asked from several threads at once, so it is `Sync`. Its `AgentRequest` names the step, the key its
+  answer is kept under (to show what the agent does meanwhile under that step), the conversation of the step's refused
+  work, and what the run may still spend. Its `AgentAnswer` may give the conversation it worked in.
+- A run that waits ends as `Outcome::Waiting`; `Record::reply` gives it answers, `Record::change` a new version of its
+  plan, and `Runner::resume` goes on with it. `Runner::detach` asks no one and waits for no time.
+- A host that keeps runs in its own store gives the runner a `Keeper`: it is told the record each run begins with, and
+  handed each entry the run keeps as soon as it is kept. A run that stopped in the middle is rebuilt from that record
+  and the entries after it with `Record::add_entries`, and `Runner::resume` goes on asking none of them again.
 
 ## Development
 
