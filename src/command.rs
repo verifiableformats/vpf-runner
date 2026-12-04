@@ -97,8 +97,15 @@ pub fn kept(dir: &Path) -> Option<Ended> {
     })
 }
 
-/// Whether a process with this id runs.
+/// Whether a process with this id runs. A process that ended and was not reaped, as happens to one whose runner
+/// is gone where nothing reaps orphans, does not.
 pub fn alive(pid: u32) -> bool {
+    if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+        let state = stat
+            .rsplit_once(") ")
+            .and_then(|(_, rest)| rest.chars().next());
+        return !matches!(state, Some('Z' | 'X') | None);
+    }
     cfg!(unix)
         && Command::new("kill")
             .args(["-0", &pid.to_string()])
@@ -214,5 +221,30 @@ pub fn run(
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::alive;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_process_that_ended_and_was_not_reaped_does_not_run() {
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("a process");
+        let pid = child.id();
+        // Not waited for, it stays a zombie until reaped.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!alive(pid));
+        child.wait().expect("reaped");
+        let mut running = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .expect("a process");
+        assert!(alive(running.id()));
+        running.kill().expect("killed");
+        running.wait().expect("reaped");
     }
 }
