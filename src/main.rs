@@ -13,7 +13,7 @@ use jiff::{Timestamp, Zoned};
 use vpf::{By, Plan, Prover, Start};
 use vpf_runner::start::{Snapshot, Window, next_schedule};
 use vpf_runner::{
-    CommandAgent, Moment, Outcome, Person, Record, Reply, Runner, Terminal, Wait,
+    CommandAgent, Keeper, Moment, Outcome, Person, Record, Reply, Runner, Terminal, Wait,
     names_asked as names_asked_in,
 };
 
@@ -343,6 +343,9 @@ fn waiting(record: &Record) -> String {
         return String::new();
     };
     let mut lines = Vec::new();
+    if list.is_empty() {
+        lines.push("  It is running, or it stopped before it ended.".to_owned());
+    }
     let mut answers = false;
     for waiting in list {
         let what = match &waiting.wait {
@@ -599,7 +602,12 @@ fn go(folder: &Path, id: Option<&str>, detach: bool, at_once: usize, agent_line:
         }
         let agent = CommandAgent::new(agent_line.clone());
         person.tell(&format!("Going on with {}: {}", record.id, record.wish));
+        let mut keeper = AgentKeeper {
+            folder,
+            line: &agent_line,
+        };
         let record = Runner::new(folder, &agent, &mut person)
+            .keeper(&mut keeper)
             .plans_in(folder)
             .detach(detach)
             .at_once(at_once)
@@ -710,6 +718,25 @@ fn remember_agent(folder: &Path, record: &Record, agent_line: &str) {
     }
 }
 
+/// Keeps the agent command of a run as soon as it begins, so that `go` goes on with it even when the run stopped
+/// in the middle.
+struct AgentKeeper<'a> {
+    folder: &'a Path,
+    line: &'a str,
+}
+
+impl Keeper for AgentKeeper<'_> {
+    fn begin(&mut self, record: &Record) {
+        let waiting = Record {
+            outcome: Outcome::Waiting(Vec::new()),
+            ..record.clone()
+        };
+        remember_agent(self.folder, &waiting, self.line);
+    }
+
+    fn kept(&mut self, _: &vpf_runner::Entry) {}
+}
+
 /// The agent command a waiting run started with, or nothing.
 fn remembered_agent(folder: &Path, id: &str) -> String {
     fs::read_to_string(agent_file(folder, id)).unwrap_or_default()
@@ -775,7 +802,12 @@ fn start(cli: &Cli) -> ExitCode {
             &std::collections::HashMap::from([("asked".to_owned(), asked.clone())]),
         );
         person.tell(&format!("Running {name}: {wish}"));
+        let mut keeper = AgentKeeper {
+            folder: &folder,
+            line: &agent_line,
+        };
         let record = Runner::new(&folder, &agent, person)
+            .keeper(&mut keeper)
             .plans_in(&plans)
             .keep_records(&name)
             .detach(cli.detach)

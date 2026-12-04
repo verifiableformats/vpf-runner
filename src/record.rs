@@ -415,6 +415,26 @@ impl Record {
         Ok(file)
     }
 
+    /// Adds entries a [`Keeper`](crate::Keeper) was handed to the run's journal, in order: an entry under a key
+    /// the journal holds takes the place of the one there. A run that stopped in the middle is rebuilt this way
+    /// from the record it began with, and goes on without asking any of them again.
+    pub fn add_entries(&mut self, entries: impl IntoIterator<Item = Entry>) {
+        let mut places: std::collections::HashMap<String, usize> = self
+            .journal
+            .iter()
+            .enumerate()
+            .map(|(place, entry)| (entry.key.clone(), place))
+            .collect();
+        for entry in entries {
+            if let Some(&place) = places.get(&entry.key) {
+                self.journal[place] = entry;
+            } else {
+                places.insert(entry.key.clone(), self.journal.len());
+                self.journal.push(entry);
+            }
+        }
+    }
+
     /// Gives a waiting run the reply to what it waits for under `key`, from `by` when they say who they are. The
     /// run goes on with it when it is resumed.
     ///

@@ -18,7 +18,7 @@ use crate::agent::{Agent, AgentAnswer, AgentRequest, Role};
 use crate::command::{self, TimeOver};
 use crate::fill::{fill, text};
 use crate::folder;
-use crate::journal::{Entry, Journal, stamp};
+use crate::journal::{Entry, Journal, Keeper, stamp};
 use crate::needs::{describe, meets};
 use crate::person::Person;
 use crate::person::{Ask, Verdict};
@@ -219,6 +219,10 @@ pub struct Runner<'a> {
     draft: Option<Record>,
     /// The work that cannot be undone that is out now: the question a run that stopped meanwhile asks of each.
     out: Vec<Waiting>,
+    /// Who is handed each entry as it is kept.
+    keeper: Option<&'a mut dyn Keeper>,
+    /// The entries the run holds that were handed out, or that it was given, by key.
+    handed: HashMap<String, Entry>,
 }
 
 impl<'a> Runner<'a> {
@@ -253,6 +257,8 @@ impl<'a> Runner<'a> {
             before: HashMap::new(),
             draft: None,
             out: Vec::new(),
+            keeper: None,
+            handed: HashMap::new(),
         }
     }
 
@@ -293,6 +299,13 @@ impl<'a> Runner<'a> {
     /// of each other, and the items of a step, are done at the same time up to it.
     pub fn at_once(&mut self, most: usize) -> &mut Self {
         self.at_once = most.max(1);
+        self
+    }
+
+    /// Hands each entry a run keeps to `keeper` as soon as it is kept, and tells it each record a run begins with,
+    /// so that a host keeps the run in its own store.
+    pub fn keeper(&mut self, keeper: &'a mut dyn Keeper) -> &mut Self {
+        self.keeper = Some(keeper);
         self
     }
 
@@ -399,6 +412,15 @@ impl<'a> Runner<'a> {
             journal: Vec::new(),
         };
         self.draft = self.name.is_some().then(|| draft.clone());
+        self.handed = journal
+            .iter()
+            .map(|entry| (entry.key.clone(), entry.clone()))
+            .collect();
+        if let Some(keeper) = self.keeper.as_deref_mut() {
+            let mut begun = draft.clone();
+            begun.journal.clone_from(&journal);
+            keeper.begin(&begun);
+        }
 
         let spent = match (&self.name, limits.month) {
             (Some(name), Some(_)) if fresh => spent_this_month(&self.folder, name, started),
@@ -478,10 +500,12 @@ impl<'a> Runner<'a> {
                     .steps(plan, asked, &mut steps, "")
                     .map_err(Halt::out_of_work);
                 entries = self.journal.entries();
-                // While work that cannot be undone is out, and once more when it ends, the record is kept, so that
-                // a run that stops meanwhile asks whether it was done instead of doing it again.
-                if was_out || !self.out.is_empty() {
-                    self.keep_while_out(&steps, &entries);
+                // Whenever the run was given something new, while work that cannot be undone is out, and once more
+                // when it ends, the record is kept, so that a run that stops meanwhile goes on from there, and asks
+                // whether work that cannot be undone was done instead of doing it again.
+                let given = self.hand_out(&entries);
+                if given || was_out || !self.out.is_empty() {
+                    self.keep_meanwhile(&steps, &entries);
                 }
                 was_out = !self.out.is_empty();
 
@@ -548,13 +572,14 @@ impl<'a> Runner<'a> {
                 for (key, done) in finished {
                     self.finish(key, done, &mut entries, &mut readers, &mut before, &folder);
                 }
+                self.hand_out(&entries);
             }
         })
     }
 
-    /// Keeps the record of the run as it stands, waiting for the person to say whether each work that cannot be
-    /// undone and is out was done, should the run stop before it ends.
-    fn keep_while_out(&mut self, steps: &[StepRecord], entries: &[Entry]) {
+    /// Keeps the record of the run as it stands while it goes on, waiting for the person to say whether each work
+    /// that cannot be undone and is out was done, should the run stop before it ends.
+    fn keep_meanwhile(&mut self, steps: &[StepRecord], entries: &[Entry]) {
         let Some(draft) = self.draft.clone() else {
             return;
         };
@@ -565,6 +590,22 @@ impl<'a> Runner<'a> {
                 "The record of this run could not be kept: {error}"
             ));
         }
+    }
+
+    /// Hands the keeper each entry it was not handed yet, or that changed since. Whether there was any.
+    fn hand_out(&mut self, entries: &[Entry]) -> bool {
+        let mut any = false;
+        for entry in entries {
+            if self.handed.get(&entry.key) == Some(entry) {
+                continue;
+            }
+            any = true;
+            if let Some(keeper) = self.keeper.as_deref_mut() {
+                keeper.kept(entry);
+            }
+            self.handed.insert(entry.key.clone(), entry.clone());
+        }
+        any
     }
 
     /// The record of the run as it stands now, from its record as it started.

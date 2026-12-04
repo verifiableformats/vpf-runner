@@ -22,6 +22,30 @@ pub struct Entry {
     pub value: Value,
 }
 
+/// Who keeps a run's entries as they come, in a store of its own: a host that must not lose what a run was given
+/// should the computer go down in the middle of it.
+///
+/// A run that stopped is rebuilt from the record it last began with and the entries kept after it, joined by
+/// [`Record::add_entries`](crate::Record::add_entries), and goes on with [`Runner::resume`](crate::Runner::resume)
+/// without asking any of them again.
+pub trait Keeper {
+    /// A run begins, or goes on: its record as it stands, with the entries it was given before. Nothing the record
+    /// holds is handed to [`Keeper::kept`] again.
+    fn begin(&mut self, record: &crate::Record) {
+        let _ = record;
+    }
+
+    /// The run was just given this: it is handed out as soon as it is kept, once. A later entry under the same key
+    /// takes the place of the earlier.
+    fn kept(&mut self, entry: &Entry);
+}
+
+impl<F: FnMut(&Entry)> Keeper for F {
+    fn kept(&mut self, entry: &Entry) {
+        self(entry);
+    }
+}
+
 /// The entries of a run, read back in any order by their keys.
 #[derive(Debug, Default)]
 pub(crate) struct Journal {

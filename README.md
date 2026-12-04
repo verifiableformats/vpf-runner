@@ -50,7 +50,10 @@ vpf-run monthly-sales-report.vpf.json --agent "my-agent" --asked "March"
   `limits.month`. It tells the person when four fifths of the month are spent.
 - Keeps a record of each run in `.vpf/runs/` in the folder: every step, its answers, each proof asked with its result
   and points, where refused work was sent, the items of a step, the steps skipped, what the person decided and who,
-  and each version of the plan the run followed, with who approved it and from which step on.
+  the files each attempt's work changed and the conversation its agent worked in, and each version of the plan the
+  run followed, with who approved it and from which step on.
+- Keeps the record again each time the run is given something, so that a run stopped in the middle, killed or with
+  the computer down, goes on with `vpf-run go` from there, asking no agent again for what it gave.
 - Holds nothing while a run waits for a person or a time: it keeps the state of the run and ends, and goes on later
   from where it stands, asking no agent, command or person again for what it was given before. While one step waits,
   the steps that do not wait for it go on.
