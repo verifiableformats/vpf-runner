@@ -361,3 +361,77 @@ fn a_waiting_run_goes_on_with_the_agent_it_started_with() {
     assert!(out.contains("Done"), "{out}");
     assert!(folder.path().join("note.md").exists());
 }
+
+#[test]
+fn no_run_starts_after_the_plan_s_until() {
+    let folder = tempfile::tempdir().expect("a folder");
+    fs::write(
+        folder.path().join("over.vpf.json"),
+        r#"{ "$schema": "vpf/1.1", "wish": "Counted", "start": { "on": "asked", "until": "2020-01-01T00:00Z" },
+             "steps": [ { "id": "count", "do": "Count.", "by": "algorithm", "run": "echo counted > counted.txt" } ] }"#,
+    )
+    .expect("a plan");
+    let output = run(folder.path(), &["over.vpf.json"], "");
+    let out = text(&output.stdout);
+
+    assert_eq!(output.status.code(), Some(1), "{out}");
+    assert!(
+        out.contains("No run starts after 2020-01-01T00:00Z"),
+        "{out}"
+    );
+    assert!(!folder.path().join("counted.txt").exists(), "{out}");
+}
+
+#[test]
+fn a_run_asked_for_before_the_plan_s_from_does_not_start() {
+    let folder = tempfile::tempdir().expect("a folder");
+    fs::write(
+        folder.path().join("early.vpf.json"),
+        r#"{ "$schema": "vpf/1.1", "wish": "Counted", "start": { "on": "asked", "from": "2999-01-01T00:00Z" },
+             "steps": [ { "id": "count", "do": "Count.", "by": "algorithm", "run": "echo counted > counted.txt" } ] }"#,
+    )
+    .expect("a plan");
+    let output = run(folder.path(), &["early.vpf.json"], "");
+    let out = text(&output.stdout);
+
+    assert_eq!(output.status.code(), Some(1), "{out}");
+    assert!(
+        out.contains("No run starts before 2999-01-01T00:00Z"),
+        "{out}"
+    );
+    assert!(!folder.path().join("counted.txt").exists(), "{out}");
+}
+
+#[test]
+fn a_plan_between_its_from_and_until_runs() {
+    let folder = tempfile::tempdir().expect("a folder");
+    fs::write(
+        folder.path().join("open.vpf.json"),
+        r#"{ "$schema": "vpf/1.1", "wish": "Counted",
+             "start": { "on": "asked", "from": "2020-01-01T00:00Z", "until": "2999-01-01T00:00Z" },
+             "steps": [ { "id": "count", "do": "Count.", "by": "algorithm", "run": "echo counted > counted.txt" } ] }"#,
+    )
+    .expect("a plan");
+    let output = run(folder.path(), &["open.vpf.json"], "");
+    let out = text(&output.stdout);
+
+    assert!(output.status.success(), "{out}\n{}", text(&output.stderr));
+    assert!(folder.path().join("counted.txt").exists(), "{out}");
+}
+
+#[test]
+fn a_repeating_plan_stops_starting_runs_at_its_until() {
+    let folder = tempfile::tempdir().expect("a folder");
+    fs::write(
+        folder.path().join("every.vpf.json"),
+        r#"{ "$schema": "vpf/1.1", "wish": "Counted", "start": { "on": "every", "minutes": 1, "until": "2020-01-01T00:00Z" },
+             "steps": [ { "id": "count", "do": "Count.", "by": "algorithm", "run": "echo counted > counted.txt" } ] }"#,
+    )
+    .expect("a plan");
+    let output = run(folder.path(), &["every.vpf.json", "--runs", "3"], "");
+    let out = text(&output.stdout);
+
+    assert_eq!(output.status.code(), Some(1), "{out}");
+    assert!(out.contains("No run starts after"), "{out}");
+    assert!(!folder.path().join("counted.txt").exists(), "{out}");
+}
