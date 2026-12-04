@@ -77,7 +77,23 @@ enum Halt {
     Stop(String),
     /// It waits for what the runner keeps in its list of what is waited for.
     Pause,
+    /// An agent it asked ended with an error, for this reason. The work it was given is refused with it; out of
+    /// such work, the run stops.
+    Failed(String),
 }
+
+impl Halt {
+    /// The halt out of any work: an agent's error stops the run.
+    fn out_of_work(self) -> Self {
+        match self {
+            Self::Failed(why) => Self::Stop(format!("{AGENT_ERROR}{why}")),
+            other => other,
+        }
+    }
+}
+
+/// How the points against work begin when its agent ended with an error.
+const AGENT_ERROR: &str = "The agent ended with an error: ";
 
 impl From<String> for Halt {
     fn from(reason: String) -> Self {
@@ -178,6 +194,8 @@ pub struct Runner<'a> {
     asked: HashSet<String>,
     /// Why agents and commands that ended could not answer, by key.
     failures: HashMap<String, String>,
+    /// The errors agents ended with, by key: the work they were given is refused with them.
+    errors: HashMap<String, String>,
     /// The soonest time a step waits for, and the step.
     soonest: Option<(Timestamp, String)>,
     /// The folder as it was when each attempt began its work, by the attempt's key, to tell its proofs what changed.
@@ -212,6 +230,7 @@ impl<'a> Runner<'a> {
             working: HashSet::new(),
             asked: HashSet::new(),
             failures: HashMap::new(),
+            errors: HashMap::new(),
             soonest: None,
             before: HashMap::new(),
         }
@@ -339,6 +358,7 @@ impl<'a> Runner<'a> {
         self.told_unmeasured = false;
         self.held = Vec::new();
         self.failures = HashMap::new();
+        self.errors = HashMap::new();
         self.asked = HashSet::new();
 
         let spent = match (&self.name, limits.month) {
@@ -359,6 +379,7 @@ impl<'a> Runner<'a> {
         let outcome = match ended {
             Ok(_) => Outcome::Done,
             Err(Halt::Stop(reason)) => Outcome::Stopped(reason),
+            Err(Halt::Failed(why)) => Outcome::Stopped(format!("{AGENT_ERROR}{why}")),
             Err(Halt::Pause) => Outcome::Waiting(std::mem::take(&mut self.waiting)),
         };
         let record = Record {
@@ -424,7 +445,9 @@ impl<'a> Runner<'a> {
                 self.jobs = Vec::new();
                 self.soonest = None;
                 let mut steps = Vec::new();
-                let ended = self.steps(plan, asked, &mut steps, "");
+                let ended = self
+                    .steps(plan, asked, &mut steps, "")
+                    .map_err(Halt::out_of_work);
                 entries = self.journal.entries();
 
                 if !matches!(ended, Err(Halt::Stop(_))) {
@@ -484,27 +507,45 @@ impl<'a> Runner<'a> {
                 finished.extend(first);
                 finished.extend(receive.try_iter());
                 for (key, done) in finished {
-                    self.working.remove(&key);
-                    let now = self.clock.now();
-                    match done.value() {
-                        Ok(value) => entries.push(Entry {
-                            key: key.clone(),
-                            at: now,
-                            by: None,
-                            value,
-                        }),
-                        Err(why) => {
-                            self.failures.insert(key.clone(), why);
-                        }
-                    }
-                    if let Some(guard) = readers.remove(&key) {
-                        if readers.is_empty() && before.take() != Some(folder::digest(&folder)) {
-                            self.failures.insert(key, guard);
-                        }
-                    }
+                    self.finish(key, done, &mut entries, &mut readers, &mut before, &folder);
                 }
             }
         })
+    }
+
+    /// Keeps what an agent or a command gave when it ended: its answer for the journal, the error of an agent, or
+    /// why the run stops. An agent that may only read and changed the folder stops the run, whatever it gave.
+    fn finish(
+        &mut self,
+        key: String,
+        done: Finished,
+        entries: &mut Vec<Entry>,
+        readers: &mut HashMap<String, String>,
+        before: &mut Option<u64>,
+        folder: &Path,
+    ) {
+        self.working.remove(&key);
+        match done {
+            Finished::Agent(Err(why)) => {
+                self.errors.insert(key.clone(), why);
+            }
+            done => match done.value() {
+                Ok(value) => entries.push(Entry {
+                    key: key.clone(),
+                    at: self.clock.now(),
+                    by: None,
+                    value,
+                }),
+                Err(why) => {
+                    self.failures.insert(key.clone(), why);
+                }
+            },
+        }
+        if let Some(guard) = readers.remove(&key) {
+            if readers.is_empty() && before.take() != Some(folder::digest(folder)) {
+                self.failures.insert(key, guard);
+            }
+        }
     }
 
     /// Now: the computer's clock, or while the run goes over what it was given before, the time of the last of it.
@@ -1009,28 +1050,27 @@ impl<'a> Runner<'a> {
                 &at,
                 &mut attempt,
             );
-            let answer = match work {
-                Ok(answer) => answer,
-                Err(reason) => {
-                    attempts.push(attempt);
-                    return Err(reason);
-                }
-            };
-            let answer = match &step.choices {
-                Some(_) => answer.trim().to_owned(),
-                None => answer,
-            };
-            let points = match self.judge(
-                plan,
-                step,
-                values,
-                skipped,
-                &answer,
-                worker.as_deref(),
-                &at,
-                &mut attempt,
-            ) {
-                Ok(points) => points,
+            let judged = work.and_then(|answer| {
+                let answer = match &step.choices {
+                    Some(_) => answer.trim().to_owned(),
+                    None => answer,
+                };
+                let points = self.judge(
+                    plan,
+                    step,
+                    values,
+                    skipped,
+                    &answer,
+                    worker.as_deref(),
+                    &at,
+                    &mut attempt,
+                )?;
+                Ok((answer, points))
+            });
+            let (answer, points) = match judged {
+                Ok(judged) => judged,
+                // The agent's error is the point against this work alone, and the rest of the run goes on.
+                Err(Halt::Failed(why)) => (String::new(), Some(format!("{AGENT_ERROR}{why}"))),
                 Err(reason) => {
                     attempts.push(attempt);
                     return Err(reason);
@@ -1431,6 +1471,9 @@ impl<'a> Runner<'a> {
     ) -> Result<T, Halt> {
         if let Some(why) = self.failures.get(&key) {
             return Err(Halt::Stop(why.clone()));
+        }
+        if let Some(why) = self.errors.get(&key) {
+            return Err(Halt::Failed(why.clone()));
         }
         if let Some((answer, _)) = self.recall(&key) {
             return Ok(answer);

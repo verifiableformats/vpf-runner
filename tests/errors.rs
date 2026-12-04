@@ -63,7 +63,9 @@ fn an_agent_error_is_a_refusal_and_the_work_is_done_again() {
     assert_eq!(failing.attempts.len(), 2);
     assert_eq!(failing.answer.as_deref(), Some("done"));
     assert!(
-        person.all().contains("Refused: The agent ended with an error: the agent's command ended with the code 2"),
+        person.all().contains(
+            "Refused: The agent ended with an error: the agent's command ended with the code 2"
+        ),
         "{}",
         person.all()
     );
@@ -71,16 +73,18 @@ fn an_agent_error_is_a_refusal_and_the_work_is_done_again() {
 }
 
 #[test]
-fn an_agent_that_keeps_failing_leaves_the_other_steps_done_and_asks_the_person() {
+fn an_agent_that_keeps_failing_asks_the_person_while_the_other_steps_go_on() {
     let folder = tempfile::tempdir().expect("a folder");
-    let (agent, mut person) = (Failing::new(u32::MAX), Scripted::new(&["no"]));
+    let (agent, mut person) = (Failing::new(3), Scripted::new(&["yes"]));
     let record = Runner::new(folder.path(), &agent, &mut person).run(&plan(TWO), "");
 
-    assert!(matches!(record.outcome, Outcome::Stopped { .. }), "{:?}", record.outcome);
-    assert_eq!(record.steps[1].answer.as_deref(), Some("done"), "{}", person.all());
-    assert_eq!(record.steps[0].attempts.len(), 3);
+    assert_eq!(record.outcome, Outcome::Done, "{}", person.all());
+    assert_eq!(record.steps[1].answer.as_deref(), Some("done"));
+    assert_eq!(record.steps[0].attempts.len(), 4);
     assert!(
-        person.all().contains("The step failing was refused 3 times"),
+        person
+            .all()
+            .contains("The step failing was refused 3 times"),
         "{}",
         person.all()
     );

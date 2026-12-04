@@ -32,6 +32,8 @@ vpf-run monthly-sales-report.vpf.json --agent "my-agent" --asked "March"
   steps instead: the person picks them, an agent names them on a line `Back to:`, and a command writes their ids
   first, one per line. Those steps are done again with the points, then the steps between, then the refused step.
 - After `limits.repeats` refused attempts (3 when absent), asks the person whether to go on.
+- Refuses only the work of an agent that ends with an error, with the error as the points against it, and goes on
+  with the rest of the run; that work is done again like any refused work.
 - When a step passes its `deadline`, asks the person whether to wait until a later one, go on without the step, or
   stop.
 - Runs an algorithm's command in the folder. With `on_fail: "agent"`, a failed command goes to an agent, and then
