@@ -574,3 +574,29 @@ fn work_sent_back_to_a_step_for_each_item_reaches_every_item() {
         [Some("note 2".to_owned()), Some("note 3".to_owned())]
     );
 }
+
+#[test]
+fn an_agent_that_explains_its_choice_is_taken_at_the_choice_on_its_last_line() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let plan = plan(
+        r#"{ "$schema": "vpf/1.1", "wish": "Designed",
+             "steps": [
+               { "id": "design", "do": "Write the design, then answer mac or cloud.", "by": "agent",
+                 "choices": ["mac", "cloud"], "proof": { "by": "algorithm", "run": "true" } },
+               { "id": "test", "do": "Test.", "by": "algorithm", "run": "echo tested", "when": { "design": "mac" } }
+             ] }"#,
+    );
+    let agent = |_: &vpf_runner::AgentRequest<'_>| {
+        Ok(vpf_runner::AgentAnswer {
+            text: "The design needs the screen, so it is tested on the Mac.\n\n  mac\n".to_owned(),
+            cost: Some(0.0),
+        })
+    };
+    let mut person = Scripted::default();
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
+
+    assert_eq!(record.outcome, Outcome::Done, "{}", person.all());
+    assert_eq!(record.steps[0].attempts.len(), 1);
+    assert_eq!(record.steps[0].answer.as_deref(), Some("mac"));
+    assert_eq!(record.steps[1].answer.as_deref(), Some("tested"));
+}
