@@ -1,0 +1,40 @@
+# Publishes the crate vpf-runner to crates.io when a release is published on GitHub, after the same checks as every
+# push. crates.io trusts this workflow by Trusted Publishing, so no token is kept. The first publication of the crate
+# needs a token: put it in the secret CARGO_REGISTRY_TOKEN of the release environment, and remove it after.
+name: release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      FIRST_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: The tag is the version of the crate
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "vpf-runner") | .version')
+          test "${GITHUB_REF_NAME}" = "v${version}" || { echo "the tag ${GITHUB_REF_NAME} is not v${version}"; exit 1; }
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build --lib --no-default-features
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+        if: env.FIRST_TOKEN == ''
+      - run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || env.FIRST_TOKEN }}
