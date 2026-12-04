@@ -314,6 +314,34 @@ fn a_plans_step_gives_the_other_plan_what_it_asks() {
 }
 
 #[test]
+fn a_plans_step_gives_the_other_plan_named_values() {
+    let folder = tempfile::tempdir().expect("a folder");
+    fs::write(
+        folder.path().join("greet.vpf.json"),
+        r#"{ "$schema": "vpf/1.1", "wish": "A greeting",
+             "steps": [ { "id": "hello", "do": "Greet.", "by": "algorithm",
+                          "run": "echo '{{asked.name}} x{{asked.times}} {{asked.to.city}} {{asked}}'" } ] }"#,
+    )
+    .expect("a plan");
+    let plan = plan(
+        r#"{ "$schema": "vpf/1.1", "wish": "Greeted",
+             "steps": [
+               { "id": "pick", "do": "Pick a name.", "by": "algorithm", "run": "echo Ana" },
+               { "id": "greet", "do": "Greet {{pick}}.", "by": "plan", "plan": "greet",
+                 "asked": { "name": "{{pick}}", "times": 2, "to": { "city": "Rio of {{pick}}" } } }
+             ] }"#,
+    );
+    let (agent, mut person) = (no_agent(), Scripted::default());
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
+
+    assert_eq!(record.outcome, Outcome::Done, "{}", person.all());
+    assert_eq!(
+        record.steps[1].answer.as_deref(),
+        Some(r#"Ana x2 Rio of Ana {"name":"Ana","times":2,"to":{"city":"Rio of Ana"}}"#)
+    );
+}
+
+#[test]
 fn a_missing_or_looping_plan_stops_the_run() {
     let folder = tempfile::tempdir().expect("a folder");
     fs::write(

@@ -147,3 +147,42 @@ fn a_reading_agent_is_not_blamed_for_what_a_command_writes_meanwhile() {
 
     assert_eq!(record.outcome, Outcome::Done, "{}", person.all());
 }
+
+#[test]
+fn the_items_of_a_step_one_by_one_are_done_one_after_the_other() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let plan = plan(
+        r#"{ "$schema": "vpf/1.1", "wish": "In order",
+             "steps": [
+               { "id": "names", "do": "Names.", "by": "algorithm", "run": "printf 'x\\ny\\nz\\n'" },
+               { "id": "each", "do": "Each.", "by": "algorithm", "for_each": "names", "one_by_one": true,
+                 "run": "echo start {{item}} >> log; sleep 0.2; echo end {{item}} >> log; echo {{item}}" }
+             ] }"#,
+    );
+    let (agent, mut person) = (no_agent(), Scripted::default());
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
+
+    assert_eq!(record.outcome, Outcome::Done, "{}", person.all());
+    assert_eq!(record.steps[1].answer.as_deref(), Some(r#"["x","y","z"]"#));
+    let log = std::fs::read_to_string(folder.path().join("log")).expect("the log");
+    assert_eq!(log, "start x\nend x\nstart y\nend y\nstart z\nend z\n");
+}
+
+#[test]
+fn agents_do_the_items_of_a_step_one_by_one_one_at_a_time() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let plan = plan(
+        r#"{ "$schema": "vpf/1.1", "wish": "Notes in order",
+             "steps": [
+               { "id": "names", "do": "Names.", "by": "algorithm", "run": "printf 'x\\ny\\nz\\n'" },
+               { "id": "each", "do": "Write about {{item}}.", "by": "agent", "for_each": "names", "one_by_one": true,
+                 "proof": { "by": "agent", "check": "It is done." } }
+             ] }"#,
+    );
+    let (agent, mut person) = (Slow::new(), Scripted::default());
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
+
+    assert_eq!(record.outcome, Outcome::Done, "{}", person.all());
+    assert_eq!(agent.most(), 1);
+    assert_eq!(record.steps[1].items.len(), 3);
+}
