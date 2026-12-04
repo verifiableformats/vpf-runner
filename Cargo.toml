@@ -9,16 +9,24 @@ repository = "https://github.com/verifiableplanformat/runner"
 homepage = "https://verifiableplanformat.org"
 keywords = ["vpf", "plan", "agents", "workflow", "verification"]
 categories = ["command-line-utilities", "development-tools"]
+exclude = [".github", ".editorconfig"]
 
 [[bin]]
 name = "vpf-run"
 path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+# The `vpf-run` command. A program that runs plans by the library alone leaves it out with
+# `default-features = false`.
+cli = ["dep:clap"]
 
 [dependencies]
 vpf = "0.5.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-clap = { version = "4", features = ["derive", "env"] }
+clap = { version = "4", features = ["derive", "env"], optional = true }
 jiff = { version = "0.2", features = ["serde"] }
 similar = "3"
 

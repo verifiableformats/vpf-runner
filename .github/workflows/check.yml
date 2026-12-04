@@ -19,3 +19,6 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: The library builds without the command
+        run: cargo build --lib --no-default-features
+      - run: cargo package --locked
