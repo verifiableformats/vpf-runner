@@ -562,6 +562,7 @@ fn a_run_killed_in_the_middle_goes_on_without_asking_its_agent_again() {
         "{said}"
     );
     assert!(!said.contains("still works"), "{said}");
+    assert!(said.contains("stopped without ending"), "{said}");
 
     fs::write(folder.path().join("fast"), "").expect("fast");
     let output = run(folder.path(), &["go"], "");
