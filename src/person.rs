@@ -85,7 +85,7 @@ pub struct Terminal<R, W> {
 }
 
 impl<R: BufRead, W: Write> Terminal<R, W> {
-    /// A person who reads `output` and writes to `input`.
+    /// A person who answers from `input` and is told on `output`.
     pub fn new(input: R, output: W) -> Self {
         Self { input, output }
     }
