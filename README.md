@@ -11,7 +11,7 @@ vpf-run monthly-sales-report.vpf.json --agent "my-agent" --asked "March"
 
 ## What it does
 
-- Checks the plan first, with the [Rust SDK](https://github.com/verifiableplanformat/rust-sdk), and does not run a
+- Checks the plan first, with the [Rust SDK](https://github.com/verifiableformats/vpf-rust), and does not run a
   plan with problems. Tells the person of any date in the plan that has already passed.
 - Starts each step when the steps it waits for are done (`after`, or the step before) and its `not_before` has come.
   While no step can start, it waits for the soonest time.
