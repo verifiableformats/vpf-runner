@@ -1416,9 +1416,15 @@ impl<'a> Runner<'a> {
                 .map(|(_, earlier)| earlier.id.clone())
                 .collect()
         };
+        // The people a person's step names approve their own work; any other step is the run's person's.
+        let people = if step.by == By::Person {
+            self.people(step, step.person.as_ref(), values, at)?
+        } else {
+            Vec::new()
+        };
         let ask = Ask {
             question: question.clone(),
-            people: Vec::new(),
+            people,
             choices: Vec::new(),
             back_to: offered.clone(),
         };

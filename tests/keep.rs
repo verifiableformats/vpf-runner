@@ -445,3 +445,49 @@ fn the_record_says_who_answered_a_step_and_who_approved_it() {
         "bo"
     );
 }
+
+#[test]
+fn work_that_cannot_be_undone_is_approved_by_the_people_its_step_names() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let plan = plan(
+        r#"{ "$schema": "vpf/1.1", "wish": "A release",
+             "steps": [
+               { "id": "publish", "do": "Publish the build.", "by": "person", "person": "lead",
+                 "irreversible": true }
+             ] }"#,
+    );
+    let (agent, mut person) = (no_agent(), Scripted::default());
+    let mut record = Runner::new(folder.path(), &agent, &mut person)
+        .detach(true)
+        .run(&plan, "");
+
+    let asked = waiting(&record);
+    let Wait::Approval(ask) = &asked[0].wait else {
+        panic!("an approval is waited for: {:?}", asked[0].wait);
+    };
+    assert!(
+        ask.question.contains("cannot be undone"),
+        "{}",
+        ask.question
+    );
+    assert_eq!(ask.people, ["lead"]);
+    let key = asked[0].key.clone();
+    assert!(
+        record.reply(&key, Reply::Yes, None).is_err(),
+        "only the step's people approve it"
+    );
+    record
+        .reply(&key, Reply::Yes, Some("lead"))
+        .expect("the lead approves");
+    let record = Runner::new(folder.path(), &agent, &mut person)
+        .detach(true)
+        .resume(&record);
+
+    let decision = record
+        .decisions
+        .iter()
+        .find(|decision| decision.step == "publish")
+        .expect("the approval is kept");
+    assert_eq!(decision.answer, "yes");
+    assert_eq!(decision.by.as_deref(), Some("lead"));
+}
