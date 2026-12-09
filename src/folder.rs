@@ -99,24 +99,31 @@ pub fn files(folder: &Path, pattern: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// A fingerprint of everything the folder holds, leaving out the runner's own `.vpf` and `.git` folders.
-pub fn digest(folder: &Path) -> u64 {
-    fn walk(path: &Path, base: &Path, hasher: &mut DefaultHasher) {
+/// Whether a walk of the folder leaves an entry out: any `.git`, and at the top of the folder the runner's own
+/// `.vpf` and the folders its host keeps for itself.
+fn left_out(path: &Path, base: &Path, entry_name: &str, hosts: &[String]) -> bool {
+    entry_name == ".git"
+        || (path == base && (entry_name == ".vpf" || hosts.iter().any(|host| host == entry_name)))
+}
+
+/// A fingerprint of everything the folder holds, leaving out the runner's own `.vpf` and `.git` folders and the
+/// folders at its top that `hosts` names.
+pub fn digest(folder: &Path, hosts: &[String]) -> u64 {
+    fn walk(path: &Path, base: &Path, hosts: &[String], hasher: &mut DefaultHasher) {
         for entry in entries(path) {
-            let entry_name = name(&entry);
-            if entry_name == ".git" || (path == base && entry_name == ".vpf") {
+            if left_out(path, base, name(&entry), hosts) {
                 continue;
             }
             entry.strip_prefix(base).unwrap_or(&entry).hash(hasher);
             if entry.is_dir() {
-                walk(&entry, base, hasher);
+                walk(&entry, base, hosts, hasher);
             } else {
                 fs::read(&entry).unwrap_or_default().hash(hasher);
             }
         }
     }
     let mut hasher = DefaultHasher::new();
-    walk(folder, folder, &mut hasher);
+    walk(folder, folder, hosts, &mut hasher);
     hasher.finish()
 }
 
@@ -138,17 +145,16 @@ pub struct Seen {
 }
 
 /// What each file of the folder is now, by its path in the folder: its size, when it last changed and the text of
-/// small text files, leaving out the runner's own `.vpf` and `.git` folders. Cheap enough to take before each piece of
-/// work.
-pub fn snapshot(folder: &Path) -> Snapshot {
-    fn walk(path: &Path, base: &Path, files: &mut Snapshot, kept: &mut u64) {
+/// small text files, leaving out the runner's own `.vpf` and `.git` folders and the folders at its top that `hosts`
+/// names. Cheap enough to take before each piece of work.
+pub fn snapshot(folder: &Path, hosts: &[String]) -> Snapshot {
+    fn walk(path: &Path, base: &Path, hosts: &[String], files: &mut Snapshot, kept: &mut u64) {
         for entry in entries(path) {
-            let entry_name = name(&entry);
-            if entry_name == ".git" || (path == base && entry_name == ".vpf") {
+            if left_out(path, base, name(&entry), hosts) {
                 continue;
             }
             if entry.is_dir() {
-                walk(&entry, base, files, kept);
+                walk(&entry, base, hosts, files, kept);
             } else if let Ok(meta) = fs::metadata(&entry) {
                 let relative = entry.strip_prefix(base).unwrap_or(&entry);
                 let path = relative.to_string_lossy().replace('\\', "/");
@@ -173,7 +179,7 @@ pub fn snapshot(folder: &Path) -> Snapshot {
         }
     }
     let mut files = Snapshot::new();
-    walk(folder, folder, &mut files, &mut 0);
+    walk(folder, folder, hosts, &mut files, &mut 0);
     files
 }
 
@@ -279,11 +285,14 @@ mod tests {
         std::fs::write(path.join("kept.txt"), "kept").expect("a file");
         std::fs::write(path.join("gone.txt"), "gone").expect("a file");
         std::fs::create_dir_all(path.join(".vpf")).expect("a folder");
-        let before = snapshot(path);
+        let before = snapshot(path, &[]);
         std::fs::write(path.join("new.txt"), "new").expect("a file");
         std::fs::remove_file(path.join("gone.txt")).expect("removed");
         std::fs::write(path.join(".vpf/run.json"), "{}").expect("a file");
-        assert_eq!(changed(&before, &snapshot(path)), ["gone.txt", "new.txt"]);
+        assert_eq!(
+            changed(&before, &snapshot(path, &[])),
+            ["gone.txt", "new.txt"]
+        );
     }
 
     #[test]
@@ -299,10 +308,10 @@ mod tests {
         };
         std::fs::write(path.join("long.txt"), lines("old")).expect("a file");
         std::fs::write(path.join("data.bin"), [0_u8, 1]).expect("a file");
-        let before = snapshot(path);
+        let before = snapshot(path, &[]);
         std::fs::write(path.join("long.txt"), lines("new")).expect("a file");
         std::fs::write(path.join("data.bin"), [0_u8, 2]).expect("a file");
-        let now = snapshot(path);
+        let now = snapshot(path, &[]);
         let shown = changes(&before, &now, &changed(&before, &now));
         assert!(
             shown.contains("-old 0\n+new 0\n") || shown.contains("-old 0\n"),

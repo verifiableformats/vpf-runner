@@ -213,3 +213,34 @@ fn the_agent_that_proves_work_judges_only_its_check() {
         "{judged}"
     );
 }
+
+#[test]
+fn the_agent_that_proves_work_is_not_shown_the_folders_the_host_keeps() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let path = folder.path().to_owned();
+    let plan = plan(
+        r#"{ "$schema": "vpf/1.1", "wish": "A short note",
+             "steps": [
+               { "id": "note", "do": "Write note.md.", "by": "agent", "tools": ["read", "write"],
+                 "proof": { "by": "agent", "check": "note.md is short." } }
+             ] }"#,
+    );
+    let (agent, requests) = agent(move |request, count| {
+        fs::create_dir_all(path.join(".host")).expect("a folder");
+        fs::write(path.join(".host").join(format!("{count}.jsonl")), "{}").expect("a file");
+        if request.role == Role::Work {
+            fs::write(path.join("note.md"), "A note.").expect("a file");
+        }
+        said("PASS")
+    });
+    let mut person = Scripted::default();
+    let record = Runner::new(folder.path(), &agent, &mut person)
+        .leave_out(".host")
+        .run(&plan, "");
+
+    assert_eq!(record.outcome, Outcome::Done);
+    let requests = requests.borrow();
+    let judged = &requests[1].prompt;
+    assert!(judged.contains("note.md"), "{judged}");
+    assert!(!judged.contains(".host"), "{judged}");
+}

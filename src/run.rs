@@ -183,6 +183,8 @@ enum Ended {
 pub struct Runner<'a> {
     folder: PathBuf,
     plans: PathBuf,
+    /// The folders at the top of the folder that the host keeps for itself, left out of what the run sees change.
+    hosts: Vec<String>,
     agent: &'a dyn Agent,
     person: &'a mut dyn Person,
     clock: Box<dyn Clock + 'a>,
@@ -231,6 +233,7 @@ impl<'a> Runner<'a> {
         Self {
             folder: folder.to_owned(),
             plans: folder.to_owned(),
+            hosts: Vec::new(),
             agent,
             person,
             clock: Box::new(SystemClock),
@@ -265,6 +268,16 @@ impl<'a> Runner<'a> {
     /// Finds the plans that steps name in this folder, `name.vpf.json`.
     pub fn plans_in(&mut self, plans: &Path) -> &mut Self {
         plans.clone_into(&mut self.plans);
+        self
+    }
+
+    /// Leaves the folder `name` at the top of the folder out of what the run sees change, as it leaves out its own
+    /// `.vpf`: a host that keeps its own state there, such as its agents' conversations, does not count as an agent
+    /// changing the folder, and proofs are not told of it.
+    pub fn leave_out(&mut self, name: &str) -> &mut Self {
+        if !self.hosts.iter().any(|host| host == name) {
+            self.hosts.push(name.to_owned());
+        }
         self
     }
 
@@ -523,7 +536,7 @@ impl<'a> Runner<'a> {
                         }
                         if let Some(guard) = guard {
                             if readers.is_empty() {
-                                before = Some(folder::digest(&folder));
+                                before = Some(folder::digest(&folder, &self.hosts));
                             }
                             readers.insert(key.clone(), guard.to_owned());
                         }
@@ -663,7 +676,7 @@ impl<'a> Runner<'a> {
             },
         }
         if let Some(guard) = readers.remove(&key) {
-            if readers.is_empty() && before.take() != Some(folder::digest(folder)) {
+            if readers.is_empty() && before.take() != Some(folder::digest(folder, &self.hosts)) {
                 self.failures.insert(key, guard);
             }
         }
@@ -1594,7 +1607,7 @@ impl<'a> Runner<'a> {
     ) -> Option<String> {
         if step.by != By::Plan && !self.before.contains_key(at) && !self.work_begun(at) {
             self.before
-                .insert(at.to_owned(), folder::snapshot(&self.folder));
+                .insert(at.to_owned(), folder::snapshot(&self.folder, &self.hosts));
         }
         let fresh = step.by == By::Agent && matches!(out, Out::Fresh);
         fresh.then(|| last_conversation(attempts)).flatten()
@@ -1610,7 +1623,7 @@ impl<'a> Runner<'a> {
         let Some(before) = self.before.get(at) else {
             return Vec::new();
         };
-        let paths = folder::changed(before, &folder::snapshot(&self.folder));
+        let paths = folder::changed(before, &folder::snapshot(&self.folder, &self.hosts));
         self.go_live();
         self.keep(key, &paths);
         paths
@@ -2068,7 +2081,7 @@ impl<'a> Runner<'a> {
             None
         } else {
             self.before.get(at).map(|before| {
-                let now = folder::snapshot(&self.folder);
+                let now = folder::snapshot(&self.folder, &self.hosts);
                 let paths = folder::changed(before, &now);
                 let lines = folder::changes(before, &now, &paths);
                 (paths, lines)

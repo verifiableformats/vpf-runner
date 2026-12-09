@@ -119,12 +119,12 @@ the folder with the prompt on its input, and what it writes to its output is the
 
 The command must give the agent only the tools `VPF_TOOLS` names. An agent that proves gets `read`, and `internet`
 too when its proof names it. The runner also checks what it can: an agent whose tools leave out `write`, and every
-agent that proves, must not change the folder, and the run stops when one does (the folder's `.git` and `.vpf` are
-not counted). A proving agent is shown the work's answer, the proofs that passed before it, the files the work
-changed and the lines it changed in small text files. It judges only its own check, and answers `PASS` or `FAIL` on
-its first line, and after `FAIL` the points against the work. A person who proves work is shown its answer with the
-question. When an agent does not write its cost, the run's cost is not measured, and the person is told when the plan
-has a cost limit.
+agent that proves, must not change the folder, and the run stops when one does (the folder's `.git` and `.vpf`, and
+the folders a host leaves out, are not counted). A proving agent is shown the work's answer, the proofs that passed
+before it, the files the work changed and the lines it changed in small text files. It judges only its own check,
+and answers `PASS` or `FAIL` on its first line, and after `FAIL` the points against the work. A person who proves
+work is shown its answer with the question. When an agent does not write its cost, the run's cost is not measured,
+and the person is told when the plan has a cost limit.
 
 ## The person
 
@@ -151,6 +151,9 @@ vpf-runner = { version = "0.4", default-features = false }
 - A host that keeps runs in its own store gives the runner a `Keeper`: it is told the record each run begins with, and
   handed each entry the run keeps as soon as it is kept. A run that stopped in the middle is rebuilt from that record
   and the entries after it with `Record::add_entries`, and `Runner::resume` goes on asking none of them again.
+- A host that keeps its own state in the folder, such as its agents' conversations, names that folder with
+  `Runner::leave_out`: the run does not count its changes against agents that may only read, and proving agents are
+  not shown them.
 
 ## Development
 

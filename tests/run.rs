@@ -162,6 +162,59 @@ fn an_agent_without_write_may_not_change_the_folder() {
 }
 
 #[test]
+fn a_folder_the_host_keeps_may_change_while_an_agent_only_reads() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let path = folder.path().to_owned();
+    let plan = plan(
+        r#"{ "$schema": "vpf/1.1", "wish": "A title",
+             "steps": [
+               { "id": "title", "do": "Write a title.", "by": "agent", "tools": ["read"],
+                 "proof": { "by": "agent", "check": "It is short." } }
+             ] }"#,
+    );
+    let (agent, _) = agent(move |_, count| {
+        // The host keeps each conversation of its agents in a folder of its own.
+        let kept = path.join(".host").join("conversations");
+        fs::create_dir_all(&kept).expect("a folder");
+        fs::write(kept.join(format!("{count}.jsonl")), "{}").expect("a file");
+        said("PASS")
+    });
+    let mut person = Scripted::default();
+    let record = Runner::new(folder.path(), &agent, &mut person)
+        .leave_out(".host")
+        .run(&plan, "");
+
+    assert_eq!(record.outcome, Outcome::Done);
+}
+
+#[test]
+fn only_the_folder_named_is_left_out() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let path = folder.path().to_owned();
+    let plan = plan(
+        r#"{ "$schema": "vpf/1.1", "wish": "A summary",
+             "steps": [
+               { "id": "sum", "do": "Sum up the notes.", "by": "agent", "tools": ["read"],
+                 "proof": { "by": "person" } }
+             ] }"#,
+    );
+    let (agent, _) = agent(move |_, _| {
+        fs::create_dir_all(path.join("notes").join(".host")).expect("a folder");
+        fs::write(path.join("notes").join(".host").join("x"), "x").expect("a file");
+        said("A summary")
+    });
+    let mut person = Scripted::new(&["yes"]);
+    let record = Runner::new(folder.path(), &agent, &mut person)
+        .leave_out(".host")
+        .run(&plan, "");
+
+    let Outcome::Stopped(reason) = record.outcome else {
+        panic!("the run went on");
+    };
+    assert!(reason.contains("changed the folder"), "{reason}");
+}
+
+#[test]
 fn after_the_repeats_the_person_decides() {
     let folder = tempfile::tempdir().expect("a folder");
     let plan = plan(
