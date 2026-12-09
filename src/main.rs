@@ -478,7 +478,9 @@ fn status(folder: &Path) -> ExitCode {
 /// The reply the words give to what is waited for.
 fn reply_of(wait: &Wait, words: &[String], back: Option<&str>) -> Result<Reply, String> {
     let text = words.join(" ");
-    let first = words
+    // A yes or a no reads the same whether its words came apart or quoted as one.
+    let said: Vec<&str> = text.split_whitespace().collect();
+    let first = said
         .first()
         .map(|word| word.to_lowercase())
         .unwrap_or_default();
@@ -503,7 +505,7 @@ fn reply_of(wait: &Wait, words: &[String], back: Option<&str>) -> Result<Reply, 
         Wait::Approval(_) | Wait::Decision(_) => match first.as_str() {
             "y" | "yes" => Ok(Reply::Yes),
             "n" | "no" => Ok(Reply::No {
-                points: words[1..].join(" "),
+                points: said[1..].join(" "),
                 back: back
                     .unwrap_or_default()
                     .split([',', ' '])

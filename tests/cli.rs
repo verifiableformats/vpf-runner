@@ -503,6 +503,31 @@ fn a_no_answered_from_elsewhere_sends_work_back_in_either_form() {
         fs::read_to_string(folder.path().join("log")).expect("the log"),
         "commit\ncommit\n"
     );
+
+    // The same no, with what is wrong, also comes as one quoted argument.
+    let key = kept(folder.path())["waiting"][0]["key"]
+        .as_str()
+        .expect("a key")
+        .to_owned();
+    let answered = run(
+        folder.path(),
+        &[
+            "answer",
+            &id,
+            &key,
+            "no the push goes to the wrong remote",
+            "--back",
+            "commit",
+        ],
+        "",
+    );
+    assert!(answered.status.success(), "{}", text(&answered.stdout));
+    run(folder.path(), &["go", "--detach"], "");
+
+    assert_eq!(
+        fs::read_to_string(folder.path().join("log")).expect("the log"),
+        "commit\ncommit\ncommit\n"
+    );
 }
 
 #[test]
