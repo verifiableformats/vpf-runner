@@ -32,13 +32,13 @@ vpf-run monthly-sales-report.vpf.json --agent "my-agent" --asked "March"
   against it, and every proof is asked again from the first. A proof with `back_to` may send it back to earlier
   steps instead: the person picks them, an agent names them on a line `Back to:`, and a command writes their ids
   first, one per line. Those steps are done again with the points, then the steps between, then the refused step.
-- Asks the person before work that cannot be undone (`irreversible`) starts, telling them what the step does with
-  its references filled, such as its command. A no stops the run, unless it says what is wrong and sends the work
-  back to steps it waits for. It asks before each item and each new attempt. While such work is out, the run's record
-  is kept, and the command's process, output and end are kept beside it: a run that stopped meanwhile waits for the
-  command if it still runs and takes it as it ended. When that is not known, the step's proofs by commands that do not
-  need its answer tell whether it was done; otherwise the person says. Once done, the person gives what it answered;
-  not done, it is done again in a new attempt.
+- Asks the person before work that cannot be undone (`irreversible`) starts, or the people a person's step names,
+  telling them what the step does with its references filled, such as its command. A no stops the run, unless it says
+  what is wrong and sends the work back to steps it waits for. It asks before each item and each new attempt. While such
+  work is out, the run's record is kept, and the command's process, output and end are kept beside it: a run that
+  stopped meanwhile waits for the command if it still runs and takes it as it ended. When that is not known, the step's
+  proofs by commands that do not need its answer tell whether it was done; otherwise the person says. Once done, the
+  person gives what it answered; not done, it is done again in a new attempt.
 - After `limits.repeats` refused attempts (3 when absent), asks the person whether to go on.
 - Refuses only the work of an agent that ends with an error, with the error as the points against it, kept in the
   attempt as `failed`, and goes on with the rest of the run; that work is done again like any refused work.
@@ -48,10 +48,10 @@ vpf-run monthly-sales-report.vpf.json --agent "my-agent" --asked "March"
   the same command runs again as the first proof of the agent's work.
 - Stops a run at `limits.deadline` or `limits.cost`, and does not start a run once the month's runs of the plan reach
   `limits.month`. It tells the person when four fifths of the month are spent.
-- Keeps a record of each run in `.vpf/runs/` in the folder: every step, its answers, each proof asked with its result
-  and points, where refused work was sent, the items of a step, the steps skipped, what the person decided and who,
-  the files each attempt's work changed and the conversation its agent worked in, and each version of the plan the
-  run followed, with who approved it and from which step on.
+- Keeps a record of each run in `.vpf/runs/` in the folder: every step, its answers and who gave them, each proof asked
+  with its result, points and who approved, where refused work was sent, the items of a step, the steps skipped, what
+  the person decided and who, the files each attempt's work changed and the conversation its agent worked in, and each
+  version of the plan the run followed, with who approved it and from which step on.
 - Keeps the record again each time the run is given something, so that a run stopped in the middle, killed or with
   the computer down, goes on with `vpf-run go` from there, asking no agent again for what it gave. An agent command
   keeps its process, output and end beside the record while it works: when the run stopped and the agent still
