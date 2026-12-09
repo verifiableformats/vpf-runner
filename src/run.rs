@@ -1286,6 +1286,7 @@ impl<'a> Runner<'a> {
                 points: Some(against.clone()),
                 skipped: false,
                 reason: None,
+                answered_by: None,
             });
             return Ok(Some(against));
         }
@@ -1312,6 +1313,7 @@ impl<'a> Runner<'a> {
                         .when
                         .as_ref()
                         .map(|when| path_words(when, &own, skipped)),
+                    answered_by: None,
                 });
                 continue;
             }
@@ -1865,8 +1867,9 @@ impl<'a> Runner<'a> {
                     choices: step.choices.clone().unwrap_or_default(),
                     back_to: Vec::new(),
                 };
-                let (answer, _) = self.text(format!("{at}answer"), &step.id, ask)?;
+                let (answer, by) = self.text(format!("{at}answer"), &step.id, ask)?;
                 attempt.answer = Some(answer.clone());
+                attempt.answered_by = by;
                 Ok(answer)
             }
             By::Plan => {
@@ -1907,6 +1910,7 @@ impl<'a> Runner<'a> {
                     passed: ended.passed,
                     skipped: false,
                     reason: None,
+                    answered_by: None,
                 });
                 if fixing.is_none() {
                     attempt.answer = Some(ended.out.trim().to_owned());
@@ -1995,6 +1999,7 @@ impl<'a> Runner<'a> {
             points,
             skipped: false,
             reason: None,
+            answered_by: None,
         };
         match proof.by {
             Prover::Algorithm => {
@@ -2040,7 +2045,8 @@ impl<'a> Runner<'a> {
                     choices: Vec::new(),
                     back_to: offered.to_vec(),
                 };
-                match self.reply(key.clone(), &step.id, Wait::Approval(ask))?.0 {
+                let (reply, by) = self.reply(key.clone(), &step.id, Wait::Approval(ask))?;
+                let (mut proved, back) = match reply {
                     Reply::No { points, back } => {
                         let points = if points.trim().is_empty() {
                             "The person said no.".to_owned()
@@ -2048,10 +2054,12 @@ impl<'a> Runner<'a> {
                             points
                         };
                         let back = back.into_iter().filter(|id| offered.contains(id)).collect();
-                        Ok((result(question, Some(points)), back))
+                        (result(question, Some(points)), back)
                     }
-                    _ => Ok((result(question, None), Vec::new())),
-                }
+                    _ => (result(question, None), Vec::new()),
+                };
+                proved.answered_by = by;
+                Ok((proved, back))
             }
         }
     }

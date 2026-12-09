@@ -404,3 +404,44 @@ fn a_run_that_goes_on_tells_only_what_is_new() {
     assert_eq!(record.outcome, Outcome::Done);
     assert_eq!(later.all(), "Step 3 · hello: Greet Ana.");
 }
+
+#[test]
+fn the_record_says_who_answered_a_step_and_who_approved_it() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let plan = plan(
+        r#"{ "$schema": "vpf/1.1", "wish": "A budget",
+             "steps": [
+               { "id": "budget", "do": "How much may we spend?", "by": "person", "person": "ana",
+                 "proof": { "by": "person", "person": "bo", "ask": "Is the budget right?" } }
+             ] }"#,
+    );
+    let (agent, mut person) = (no_agent(), Scripted::default());
+    let mut record = Runner::new(folder.path(), &agent, &mut person)
+        .detach(true)
+        .run(&plan, "");
+    let key = waiting(&record)[0].key.clone();
+    record
+        .reply(&key, Reply::Text("100".to_owned()), Some("ana"))
+        .expect("Ana answers");
+    let mut record = Runner::new(folder.path(), &agent, &mut person)
+        .detach(true)
+        .resume(&record);
+    let key = waiting(&record)[0].key.clone();
+    record
+        .reply(&key, Reply::Yes, Some("bo"))
+        .expect("Bo approves");
+    let record = Runner::new(folder.path(), &agent, &mut person)
+        .detach(true)
+        .resume(&record);
+
+    assert_eq!(record.outcome, Outcome::Done);
+    let attempt = &record.steps[0].attempts[0];
+    assert_eq!(attempt.answered_by.as_deref(), Some("ana"));
+    assert_eq!(attempt.proofs[0].answered_by.as_deref(), Some("bo"));
+    let kept = record.to_json();
+    assert_eq!(kept["steps"][0]["attempts"][0]["answered_by"], "ana");
+    assert_eq!(
+        kept["steps"][0]["attempts"][0]["proofs"][0]["answered_by"],
+        "bo"
+    );
+}

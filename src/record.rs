@@ -107,6 +107,9 @@ pub struct ProofRecord {
     /// Why it was skipped: the answer it is for, and the answer given.
     #[serde(default)]
     pub reason: Option<String>,
+    /// Who approved or refused, for a proof by a person, when they said who they are.
+    #[serde(default)]
+    pub answered_by: Option<String>,
 }
 
 impl Serialize for ProofRecord {
@@ -126,6 +129,9 @@ impl Serialize for ProofRecord {
         if let Some(reason) = &self.reason {
             map.serialize_entry("reason", reason)?;
         }
+        if let Some(answered_by) = &self.answered_by {
+            map.serialize_entry("answered_by", answered_by)?;
+        }
         map.end()
     }
 }
@@ -138,6 +144,9 @@ pub struct Attempt {
     /// What they answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
+    /// Who answered, for a step by a person, when they said who they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<String>,
     /// The proofs asked, in order, up to the first that refused.
     pub proofs: Vec<ProofRecord>,
     /// The steps of the other plan, for a step by `plan`.
@@ -165,6 +174,7 @@ impl Attempt {
         Self {
             by: by.to_owned(),
             answer: None,
+            answered_by: None,
             proofs: Vec::new(),
             steps: Vec::new(),
             back: Vec::new(),
