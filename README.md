@@ -63,8 +63,9 @@ vpf-run monthly-sales-report.vpf.json --agent "my-agent" --asked "March"
   person who asked: the steps that ended stay as they were, and a step that started keeps its `id`, `by` and `do`.
 
 - Does the steps that wait for none of each other at the same time, and the items of a step, with at most 8 agents
-  and commands working at once (`--at-once`). An agent that may only read works while nothing else writes, so that
-  a change to the folder is known to be its own.
+  and commands working at once (`--at-once`). Agents that may only read, such as the agents that prove, work at the
+  same time as the rest: while nothing that may write works beside them, a change to the folder stops the run as
+  theirs; beside work that writes, the tools the host gives them keep them to reading.
 
 ## Waiting and going on
 
@@ -117,10 +118,12 @@ the folder with the prompt on its input, and what it writes to its output is the
 | `VPF_COST_FILE`         | A file where the command may write what the answer cost, one number per line. |
 | `VPF_CONVERSATION_FILE` | A file where the command may write the id of the conversation it worked in. |
 
-The command must give the agent only the tools `VPF_TOOLS` names. An agent that proves gets `read`, and `internet`
-too when its proof names it. The runner also checks what it can: an agent whose tools leave out `write`, and every
-agent that proves, must not change the folder, and the run stops when one does (the folder's `.git` and `.vpf`, and
-the folders a host leaves out, are not counted). A proving agent is shown the work's answer, the proofs that passed
+The command must give the agent only the tools `VPF_TOOLS` names: that is what keeps an agent to its tools. An agent
+that proves gets `read`, and `internet` too when its proof names it. The runner also checks what it can: an agent whose
+tools leave out `write`, and every agent that proves, must not change the folder, and the run stops when the folder
+changed while only such agents worked (the folder's `.git` and `.vpf`, and the folders a host leaves out, are not
+counted). While work that may write runs beside them, a change cannot be told apart, and only the tools the command
+gives them keep them to reading. A proving agent is shown the work's answer, the proofs that passed
 before it, the files the work changed and the lines it changed in small text files. It judges only its own check,
 and answers `PASS` or `FAIL` on its first line, and after `FAIL` the points against the work. A person who proves
 work is shown its answer with the question. When an agent does not write its cost, the run's cost is not measured,

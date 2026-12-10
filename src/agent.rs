@@ -55,7 +55,8 @@ pub struct AgentRequest<'a> {
     pub agent: Option<&'a str>,
     /// The model, when the plan names one.
     pub model: Option<&'a str>,
-    /// The only kinds of tools it may use.
+    /// The only kinds of tools it may use. The host keeps the agent to them: the runner can tell that an agent
+    /// without `write` changed the folder only while nothing that may write works beside it.
     pub tools: Vec<&'static str>,
     /// The folder it works in.
     pub folder: &'a Path,
