@@ -6,9 +6,9 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
-use vpf_runner::{AgentAnswer, AgentRequest, Outcome, Runner};
+use vpf_runner::{AgentAnswer, AgentRequest, Outcome, Role, Runner};
 
-use common::{Scripted, no_agent, plan};
+use common::{Scripted, agent, no_agent, plan, said};
 
 /// Waits until the files `names` are all in the folder, for at most five seconds, and fails when they are not.
 fn meet(names: &str) -> String {
@@ -183,4 +183,58 @@ fn agents_do_the_items_of_a_step_one_by_one_one_at_a_time() {
     assert_eq!(record.outcome, Outcome::Done, "{}", person.all());
     assert_eq!(agent.most(), 1);
     assert_eq!(record.steps[1].items.len(), 3);
+}
+
+#[test]
+fn an_agent_that_only_reads_works_at_the_same_time_as_one_that_writes() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let plan = plan(
+        r#"{ "$schema": "vpf/1.1", "wish": "Counted and written",
+             "steps": [
+               { "id": "count", "do": "Count the notes.", "by": "agent", "tools": ["read"],
+                 "proof": { "by": "algorithm", "run": "true" } },
+               { "id": "poem", "do": "Write a poem.", "by": "agent", "after": [],
+                 "proof": { "by": "algorithm", "run": "true" } }
+             ] }"#,
+    );
+    let (agent, mut person) = (Slow::new(), Scripted::default());
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
+
+    assert_eq!(record.outcome, Outcome::Done, "{}", person.all());
+    assert_eq!(agent.most(), 2);
+}
+
+#[test]
+fn an_agent_proves_one_step_while_another_step_is_worked_on() {
+    let folder = tempfile::tempdir().expect("a folder");
+    // The judge leaves word outside the folder, where it may write, once it has proven the line.
+    let aside = tempfile::tempdir().expect("a folder aside");
+    let (path, word) = (folder.path().to_owned(), aside.path().join("proven"));
+    let plan = plan(&format!(
+        r#"{{ "$schema": "vpf/1.1", "wish": "Written and proven",
+             "steps": [
+               {{ "id": "line", "do": "Write a line.", "by": "agent",
+                  "proof": {{ "by": "agent", "check": "It is done." }} }},
+               {{ "id": "pages", "do": "Build the pages.", "by": "algorithm", "after": [],
+                  "run": "for i in $(seq 50); do [ -e '{word}' ] && break; sleep 0.1; done; echo built > pages" }}
+             ] }}"#,
+        word = word.display()
+    ));
+    let (agent, _) = agent(move |request, _| {
+        if request.role == Role::Judge {
+            // The pages are still being built while the line is proven.
+            let building = !path.join("pages").exists();
+            std::fs::write(&word, "").expect("a file");
+            return said(if building {
+                "PASS"
+            } else {
+                "FAIL\nThe pages were built first."
+            });
+        }
+        said("A line.")
+    });
+    let mut person = Scripted::default();
+    let record = Runner::new(folder.path(), &agent, &mut person).run(&plan, "");
+
+    assert_eq!(record.outcome, Outcome::Done, "{}", person.all());
 }

@@ -493,9 +493,7 @@ impl<'a> Runner<'a> {
         let folder = self.folder.clone();
         thread::scope(|scope| {
             let (send, receive) = mpsc::channel::<(String, Finished)>();
-            // The guard of each agent that may only read and works now, and the folder before they began.
-            let mut readers: HashMap<String, String> = HashMap::new();
-            let mut before: Option<u64> = None;
+            let mut readers = Readers::default();
             // Whether work that cannot be undone was out when the run went over it last.
             let mut was_out = false;
             loop {
@@ -527,18 +525,17 @@ impl<'a> Runner<'a> {
                         if self.working.len() >= self.at_once || self.working.contains(&key) {
                             continue;
                         }
-                        let guard = job.guard();
-                        // An agent that may only read works only while nothing writes, so that what it changes
-                        // is known to be its own.
-                        let writing = self.working.len() > readers.len();
-                        if guard.is_some() && writing || guard.is_none() && !readers.is_empty() {
-                            continue;
-                        }
-                        if let Some(guard) = guard {
-                            if readers.is_empty() {
-                                before = Some(folder::digest(&folder, &self.hosts));
+                        // Agents that may only read work at the same time as everything else. While nothing that
+                        // may write works beside them, a change to the folder is known to be theirs.
+                        let writing = self.working.len() > readers.guards.len();
+                        if let Some(guard) = job.guard() {
+                            if readers.guards.is_empty() {
+                                readers.before =
+                                    (!writing).then(|| folder::digest(&folder, &self.hosts));
                             }
-                            readers.insert(key.clone(), guard.to_owned());
+                            readers.guards.insert(key.clone(), guard.to_owned());
+                        } else {
+                            readers.before = None;
                         }
                         self.working.insert(key.clone());
                         let send = send.clone();
@@ -588,7 +585,7 @@ impl<'a> Runner<'a> {
                 finished.extend(first);
                 finished.extend(receive.try_iter());
                 for (key, done) in finished {
-                    self.finish(key, done, &mut entries, &mut readers, &mut before, &folder);
+                    self.finish(key, done, &mut entries, &mut readers, &folder);
                 }
                 self.hand_out(&entries);
             }
@@ -651,8 +648,7 @@ impl<'a> Runner<'a> {
         key: String,
         done: Finished,
         entries: &mut Vec<Entry>,
-        readers: &mut HashMap<String, String>,
-        before: &mut Option<u64>,
+        readers: &mut Readers,
         folder: &Path,
     ) {
         self.working.remove(&key);
@@ -675,9 +671,12 @@ impl<'a> Runner<'a> {
                 }
             },
         }
-        if let Some(guard) = readers.remove(&key) {
-            if readers.is_empty() && before.take() != Some(folder::digest(folder, &self.hosts)) {
-                self.failures.insert(key, guard);
+        if let Some(guard) = readers.guards.remove(&key) {
+            if readers.guards.is_empty() {
+                let before = readers.before.take();
+                if before.is_some_and(|before| before != folder::digest(folder, &self.hosts)) {
+                    self.failures.insert(key, guard);
+                }
             }
         }
     }
@@ -2230,6 +2229,16 @@ struct Request {
     tools: Vec<&'static str>,
     /// When the agent may not change the folder: why the run stops if it does.
     guard: Option<String>,
+}
+
+/// The agents that may only read and work now.
+#[derive(Default)]
+struct Readers {
+    /// The guard of each, by its key: why the run stops when the folder changed while they worked.
+    guards: HashMap<String, String>,
+    /// The folder as it was when the first of them began, while nothing that may write has worked beside them:
+    /// then a change to the folder is known to be theirs.
+    before: Option<u64>,
 }
 
 /// An agent or a command a step asks, to work while the run goes on.
